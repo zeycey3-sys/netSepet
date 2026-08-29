@@ -1,49 +1,11 @@
 'use client';
 
-import { useState } from 'react';
-
-export default function Home() {
-  // Şifre doğrulama state'i
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [passcode, setPasscode] = useState('');
-  
-  // ... kodunun geri kalanı
-// Arkadaşlarınıza vereceğiniz özel şifre
-const SECRET_CODE = "sepet2026"; 
-
-const handleLogin = (e) => {
-  e.preventDefault();
-  if (passcode === SECRET_CODE) {
-    setIsAuthenticated(true);
-  } else {
-    alert("Hatalı şifre!");
-  }
-};
-
-// Eğer giriş yapılmadıysa sadece Şifre Ekranını göster:
-if (!isAuthenticated) {
-  return (
-    <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans">
-      <form onSubmit={handleLogin} className="bg-white p-6 rounded-xl border border-slate-200 shadow-md max-w-sm w-full space-y-3">
-        <h2 className="font-extrabold text-slate-800 text-center text-sm">🔒 netSepet Özel Erişimi</h2>
-        <p className="text-[11px] text-slate-500 text-center">Bu uygulama sadece davet edilen kişilere açıktır.</p>
-        <input
-          type="password"
-          placeholder="Erişim Şifresi"
-          value={passcode}
-          onChange={(e) => setPasscode(e.target.value)}
-          className="w-full border border-slate-200 rounded-lg p-2 text-xs outline-none focus:border-emerald-500"
-        />
-        <button type="submit" className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 rounded-lg text-xs transition">
-          Giriş Yap
-        </button>
-      </form>
-    </div>
-  );
-}
-import { useMemo, useState, useEffect } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import Image from 'next/image';
 
+// =========================
+// YARDIMCI FONKSİYONLAR
+// =========================
 function money(value) {
   return Number(value || 0).toFixed(2);
 }
@@ -146,7 +108,11 @@ function normalizeSizeForCompare(size) {
   return value;
 }
 
+// =========================
+// ANA BİLEŞEN
+// =========================
 export default function Home() {
+  // UYGULAMA STATE'LERİ
   const [userInput, setUserInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState(null);
@@ -504,6 +470,7 @@ export default function Home() {
     },
   };
 
+  // UYGULAMA ANA EKRANI
   return (
     <main className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-100 pb-24 text-xs font-sans transition-colors duration-200">
       {/* HEADER */}
