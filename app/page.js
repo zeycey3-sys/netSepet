@@ -197,7 +197,7 @@ export default function Home() {
 
     try {
       const response = await fetch(
-        'http://localhost:8000/api/optimize-basket',
+        'https://netsepet.onrender.com/api/optimize-basket',
         {
           method: 'POST',
           headers: {
