@@ -1,9 +1,13 @@
-
 'use client';
-// Şifre doğrulama state'i
-const [isAuthenticated, setIsAuthenticated] = useState(false);
-const [passcode, setPasscode] = useState('');
 
+import { useState } from 'react';
+
+export default function Home() {
+  // Şifre doğrulama state'i
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [passcode, setPasscode] = useState('');
+  
+  // ... kodunun geri kalanı
 // Arkadaşlarınıza vereceğiniz özel şifre
 const SECRET_CODE = "sepet2026"; 
 
