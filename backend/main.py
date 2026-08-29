@@ -1,8 +1,22 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import re
 import unicodedata
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware  # <-- Eklenen import
+
+app = FastAPI()
+
+# 🌐 CORS AYARI (Vercel frontend'inin erişebilmesi için)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Tüm sitelerden/Vercel'den gelen isteklere izin ver
+    allow_credentials=True,
+    allow_methods=["*"],  # GET, POST tüm metodlara izin ver
+    allow_headers=["*"],
+)
+
+# ... Kodunun geri kalan kısmı (endpoints vb.)
 
 from services.migros import search_migros
 from services.sok import search_sok
