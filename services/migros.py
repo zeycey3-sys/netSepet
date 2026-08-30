@@ -1,109 +1,160 @@
-import httpx
+import time
 from datetime import datetime, timezone
+from curl_cffi import requests
 
+BASE_RECOMMENDATION_URL = "https://www.migros.com.tr/rest/recommendations/products"
 
-BASE_URL = "https://www.migros.com.tr/rest/search/screens/products"
+def search_migros(query: str, product_id: int = 20000011011520):
+    print(f"\n🟢 MIGROS TAVSİYE ARAMASI BAŞLADI: {query} (ProductID: {product_id})")
 
+    reid = f"{int(time.time() * 1000)}000106"
+    params = {"reid": reid}
 
-def search_migros(query: str):
-    """
-    Migros Sanal Market'te gerçek ürün araması yapar.
-    """
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Language": "tr",
+        "Origin": "https://www.migros.com.tr",
+        "Referer": "https://www.migros.com.tr/",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            "Version/26.5.2 Safari/605.1.15"
+        ),
+        "X-Device-PWA": "true",
+        "X-PWA": "true",
+        "X-FORWARDED-REST": "true",
+    }
+
+    cookies = {
+        "CLIENT_SESSION_ID": "c434e220-a7de-44bc-9fb1-4761260ba720",
+        "rnid": "02a2acfe-095d-4864-bbd5-ab248677b52f",
+        "VSTR_ID": "8a841176-2928-49d9-a729-2a0836aa0a3f",
+    }
+
+    payload = {
+        "context": "CROSS_PRODUCT",
+        "source": "REGULAR",
+        "productId": product_id
+    }
 
     try:
-        params = {
-            "q": query,
-        }
+        print("📡 Migros REST API (POST) isteği gönderiliyor...")
 
-        headers = {
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "tr",
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-                "Version/26.5.2 Safari/605.1.15"
-            ),
-            "Referer": "https://www.migros.com.tr/",
-            "X-Device-PWA": "true",
-            "X-PWA": "true",
-            "X-FORWARDED-REST": "true",
-        }
+        response = requests.post(
+            BASE_RECOMMENDATION_URL,
+            params=params,
+            headers=headers,
+            cookies=cookies,
+            json=payload,
+            impersonate="chrome120",
+            timeout=15,
+        )
 
-        with httpx.Client(
-            timeout=30,
-            follow_redirects=True,
-        ) as client:
-
-            response = client.get(
-                BASE_URL,
-                params=params,
-                headers=headers,
-            )
+        print(f"📥 MIGROS HTTP STATUS: {response.status_code}")
 
         if response.status_code != 200:
             return {
                 "success": False,
                 "market": "Migros",
-                "message": f"Migros arama isteği başarısız: HTTP {response.status_code}",
+                "message": f"Migros isteği başarısız: HTTP {response.status_code}",
                 "query": query,
                 "results": [],
             }
 
-        response.encoding = "utf-8"
-        data = response.json()
+        raw_data = response.json()
+        raw_products = []
 
-        store_product_infos = (
-            data
-            .get("data", {})
-            .get("searchInfo", {})
-            .get("storeProductInfos", [])
-        )
+        # 🛠️ İç içe listeleri (nested lists) temizleyen recursive fonksiyon
+        def flatten_items(item):
+            if isinstance(item, list):
+                for sub in item:
+                    flatten_items(sub)
+            elif isinstance(item, dict):
+                raw_products.append(item)
+
+        flatten_items(raw_data)
+
+        print(f"🛒 MIGROS BULUNAN HAM ÜRÜN SAYISI: {len(raw_products)}")
 
         results = []
 
-        for product in store_product_infos:
+        for product in raw_products:
+            # Artık 'product'ın kesinlikle dict olduğundan eminiz
+            product_name = (
+                product.get("name")
+                or product.get("productName")
+                or product.get("title")
+            )
 
-            price = product.get("shownPrice")
+            if not product_name:
+                continue
+
+            price = (
+                product.get("shownPrice")
+                or product.get("salePrice")
+                or product.get("price")
+            )
 
             if price is None:
                 continue
 
-            # Migros API fiyatları kuruş olarak döndürüyor.
-            price = price / 100
+            try:
+                price = float(price)
+                if price > 1000:
+                    price = price / 100
+            except (TypeError, ValueError):
+                continue
 
-            amount = product.get("unitAmount")
-            unit = product.get("unit")
+            if price <= 0:
+                continue
 
-            # Gram / kg dönüşümü
+            amount = product.get("unitAmount") or product.get("amount")
+            unit = product.get("unit") or product.get("unitType")
+
+            if amount is not None:
+                try:
+                    amount = float(amount)
+                except (TypeError, ValueError):
+                    pass
+
             price_per_kg = None
+            price_per_liter = None
+            unit_upper = str(unit or "").upper()
 
-            if unit == "GRAM" and amount:
-                price_per_kg = round(price / amount * 1000, 2)
+            if amount and unit_upper in ["GRAM", "G", "GR"]:
+                price_per_kg = round(price / float(amount) * 1000, 2)
+            elif amount and unit_upper in ["KG", "KILOGRAM"]:
+                price_per_kg = round(price / float(amount), 2)
+            elif amount and unit_upper in ["ML", "MILLILITER"]:
+                price_per_liter = round(price / float(amount) * 1000, 2)
+            elif amount and unit_upper in ["L", "LT", "LITER", "LITRE"]:
+                price_per_liter = round(price / float(amount), 2)
 
-            elif unit == "KG" and amount:
-                price_per_kg = round(price / amount, 2)
-
-            # Ürün URL'si
             pretty_name = product.get("prettyName")
-
-            url = None
-
-            if pretty_name:
-                url = f"https://www.migros.com.tr/{pretty_name}"
+            product_url = f"https://www.migros.com.tr/{pretty_name}" if pretty_name else None
 
             results.append({
-                "market": "Migros",
-                "name": product.get("name"),
-                "price": price,
+                "product_name": product_name,
+                "name": product_name,
+                "price": round(price, 2),
                 "quantity": 1,
                 "amount": amount,
                 "unit": unit,
+                "market": "Migros",
                 "price_per_kg": price_per_kg,
-                "price_per_liter": None,
+                "price_per_liter": price_per_liter,
                 "source": "live",
-                "url": url,
+                "product_id": (
+                    product.get("productId")
+                    or product.get("id")
+                    or product.get("storeProductId")
+                ),
+                "url": product_url,
                 "fetched_at": datetime.now(timezone.utc).isoformat(),
             })
+
+        print(f"✅ MIGROS GEÇERLİ ÜRÜN SAYISI: {len(results)}")
 
         return {
             "success": True,
@@ -112,18 +163,8 @@ def search_migros(query: str):
             "results": results,
         }
 
-    except httpx.RequestError as e:
-
-        return {
-            "success": False,
-            "market": "Migros",
-            "message": f"Bağlantı hatası: {str(e)}",
-            "query": query,
-            "results": [],
-        }
-
     except Exception as e:
-
+        print("❌ MIGROS BEKLENMEYEN HATA:", repr(e))
         return {
             "success": False,
             "market": "Migros",

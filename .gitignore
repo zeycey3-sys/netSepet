@@ -39,3 +39,15 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# netSepet local/private files
+.env
+backend/.env
+__pycache__/
+*.pyc
+.next/
+node_modules/
+
+# Local backups
+*.backup-*
+*.before-*

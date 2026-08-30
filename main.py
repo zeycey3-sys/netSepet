@@ -1,48 +1,83 @@
+import re
+import unicodedata
+from typing import Any, Dict, List, Optional, Tuple
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import re
-import unicodedata
 
 from services.migros import search_migros
 from services.sok import search_sok
 from services.a101 import search_a101
+from services.macrocenter import search_macrocenter
+from typing import Dict, List
+from services.gemini_parser import parse_shopping_list_with_gemini
 
-app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-class BasketRequest(BaseModel):
-    user_input: str
 
 MARKETS = {
     "Migros": search_migros,
     "ŞOK": search_sok,
     "A101": search_a101,
+    "Macrocenter": search_macrocenter,
 }
 
-# ============================================================
-# TEXT NORMALIZATION
-# ============================================================
+app = FastAPI(title="netSepet API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class BasketRequest(BaseModel):
+    user_input: str
+
+
+class AIParseRequest(BaseModel):
+    user_input: str
+
+
+@app.post("/api/ai-parse")
+def ai_parse(request: AIParseRequest):
+    user_input = (request.user_input or "").strip()
+
+    if not user_input:
+        return {
+            "status": "error",
+            "message": "Alışveriş listesi boş.",
+            "items": [],
+        }
+
+    try:
+        items = parse_shopping_list_with_gemini(user_input)
+
+        print("\n🤖 GEMINI AI PARSER")
+        print("📥 Kullanıcı:", user_input)
+        print("📦 AI ürünleri:", items)
+
+        return {
+            "status": "success",
+            "original_input": user_input,
+            "items": items,
+        }
+
+    except Exception as error:
+        print("❌ GEMINI AI HATASI:", error)
+        return {
+            "status": "error",
+            "message": "AI alışveriş listesini analiz edemedi.",
+            "items": [],
+        }
+
 
 def normalize_text(text: str) -> str:
-    """
-    Türkçe karakterleri ve farklı yazımları normalize eder.
-    """
     if not text:
         return ""
 
     text = str(text).lower().strip()
-
     replacements = {
         "ı": "i",
         "ş": "s",
@@ -51,271 +86,206 @@ def normalize_text(text: str) -> str:
         "ö": "o",
         "ç": "c",
     }
-
     for old, new in replacements.items():
         text = text.replace(old, new)
 
     text = unicodedata.normalize("NFKD", text)
-    text = "".join(
-        char for char in text
-        if not unicodedata.combining(char)
-    )
-
+    text = "".join(char for char in text if not unicodedata.combining(char))
     text = re.sub(r"[^a-z0-9\s]", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
-    return text
 
-def tokenize(text: str):
-    """
-    Metni anlamlı kelimelere ayırır.
-    """
-    text = normalize_text(text)
+def tokenize(text: str) -> List[str]:
+    normalized = normalize_text(text)
+    return normalized.split() if normalized else []
 
-    tokens = [
-        token
-        for token in text.split()
-        if len(token) >= 2
-    ]
 
-    return tokens
-
-# ============================================================
-# SIZE / UNIT EXTRACTION
-# ============================================================
-
-def extract_size_value(text: str):
+def extract_size_value(text: str) -> Tuple[Optional[float], Optional[str]]:
     if not text:
         return None, None
 
-    text_lower = normalize_text(text).replace(",", ".")
+    raw = str(text).lower().strip().replace(",", ".")
+    replacements = {
+        "ı": "i",
+        "ş": "s",
+        "ğ": "g",
+        "ü": "u",
+        "ö": "o",
+        "ç": "c",
+    }
+    for old, new in replacements.items():
+        raw = raw.replace(old, new)
 
-    # 500 ml
-    m_ml = re.search(
-        r"(\d+(?:\.\d+)?)\s*(ml)\b",
-        text_lower
-    )
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*ml\b", raw)
+    if match:
+        return float(match.group(1)) / 1000.0, "L"
 
-    if m_ml:
-        return float(m_ml.group(1)) / 1000.0, "L"
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:l|lt|litre|liter)\b", raw)
+    if match:
+        return float(match.group(1)), "L"
 
-    # 1 litre / 1 l / 1 lt
-    m_l = re.search(
-        r"(\d+(?:\.\d+)?)\s*(l|lt|litre|liter)\b",
-        text_lower
-    )
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:g|gr|gram)\b", raw)
+    if match:
+        return float(match.group(1)) / 1000.0, "KG"
 
-    if m_l:
-        return float(m_l.group(1)), "L"
-
-    # 500 gram
-    m_g = re.search(
-        r"(\d+(?:\.\d+)?)\s*(g|gr|gram)\b",
-        text_lower
-    )
-
-    if m_g:
-        return float(m_g.group(1)) / 1000.0, "KG"
-
-    # 1 kg
-    m_kg = re.search(
-        r"(\d+(?:\.\d+)?)\s*(kg|kilo)\b",
-        text_lower
-    )
-
-    if m_kg:
-        return float(m_kg.group(1)), "KG"
+    match = re.search(r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:kg|kilo)\b", raw)
+    if match:
+        return float(match.group(1)), "KG"
 
     return None, None
 
-# ============================================================
-# PRODUCT TYPE DEFINITIONS
-# ============================================================
 
-PRODUCT_TYPES = {
-    "sut": {
-        "required": ["sut"],
-        "blocked": [
-            "kefir",
-            "ayran",
-            "yogurt",
-            "peynir",
-            "krema",
-            "puding",
-            "milkshake",
-        ],
-    },
-    "laktozsuz_sut": {
-        "required": ["sut"],
-        "must_have": ["laktozsuz"],
-        "blocked": [
-            "kefir",
-            "ayran",
-            "yogurt",
-            "peynir",
-            "krema",
-            "puding",
-            "milkshake",
-        ],
-    },
-    "kefir": {
-        "required": ["kefir"],
-        "blocked": [
-            "sut",
-            "ayran",
-        ],
-    },
-    "yogurt": {
-        "required": ["yogurt"],
-        "blocked": [
-            "kefir",
-            "ayran",
-            "milkshake",
-        ],
-    },
-    "labne": {
-        "required": ["labne"],
-        "blocked": [
-            "kraker",
-            "biskuvi",
-            "cips",
-            "atistirmalik",
-            "galeta",
-        ],
-    },
-    "salca": {
-        "required": ["salca"],
-        "blocked": [
-            "pure",
-            "corba",
-            "sos",
-            "harc",
-            "bulyon",
-            "ketcap",
-        ],
-    },
-    "makarna": {
-        "required": ["makarna"],
-        "blocked": [
-            "sos",
-            "corba",
-            "pesto",
-        ],
-    },
-    "kabartma_tozu": {
-        "required": ["kabartma", "tozu"],
-        "blocked": [
-            "deterjan",
-            "temizlik",
-        ],
-    },
-    "yumurta": {
-        "required": ["yumurta"],
-        "blocked": [
-            "cikolata",
-            "surpriz",
-            "oyuncak",
-            "makarna",
-            "eriste",
-            "firca",
-            "yumurtalik",
-        ],
-    },
-    "cola_zero": {
-        "required": ["cola"],
-        "must_have_any": ["zero", "sugar"],
-        "blocked": [
-            "original",
-            "classic",
-            "normal",
-        ],
-    },
-    "kahve": {
-        "required": ["kahve"],
-        "blocked": [
-            "kahve aromali",
-        ],
-    },
-}
+def extract_count_value(text: str) -> Optional[int]:
+    if not text:
+        return None
 
-# ============================================================
-# PRODUCT TYPE DETECTION
-# ============================================================
+    raw = str(text).lower().strip()
+    replacements = {
+        "ı": "i",
+        "ş": "s",
+        "ğ": "g",
+        "ü": "u",
+        "ö": "o",
+        "ç": "c",
+    }
+    for old, new in replacements.items():
+        raw = raw.replace(old, new)
 
-def detect_product_type(query: str):
-    q = normalize_text(query)
+    match = re.search(r"(?<!\d)(\d{1,3})\s*['’]?\s*(?:li|lu)\b", raw)
+    if match:
+        return int(match.group(1))
 
-    # Özel durumlar önce kontrol edilmeli
-    if "laktozsuz" in q and "sut" in q:
-        return "laktozsuz_sut"
-
-    if (
-        "cola zero" in q
-        or "coca cola zero" in q
-        or "coca cola sugar" in q
-    ):
-        return "cola_zero"
-
-    if "kabartma" in q and "tozu" in q:
-        return "kabartma_tozu"
-
-    for product_type, rules in PRODUCT_TYPES.items():
-        required = rules.get("required", [])
-        if required and all(word in q for word in required):
-            return product_type
+    match = re.search(r"(?<!\d)(\d{1,3})\s*adet\b", raw)
+    if match:
+        return int(match.group(1))
 
     return None
 
-# ============================================================
-# PRODUCT CATEGORY VALIDATION
-# ============================================================
+
+def build_market_search_query(original_item: str) -> str:
+    if not original_item:
+        return ""
+
+    query = str(original_item).strip()
+    query = re.sub(
+        r"(?<!\d)\d{1,3}\s*['’]?\s*(?:li|lu)\b",
+        " ",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(
+        r"(?<!\d)\d{1,3}\s*adet\b",
+        " ",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(
+        r"(?<!\d)\d+(?:[\.,]\d+)?\s*(?:ml|l|lt|litre|liter|g|gr|gram|kg|kilo)\b",
+        " ",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(r"\s+", " ", query).strip()
+    return query or original_item.strip()
+
+
+PRODUCT_TYPES = {
+    "laktozsuz_sut": {"required": ["laktozsuz", "sut"]},
+    "sut": {"required": ["sut"]},
+    "su": {"required": ["su"]},
+    "yumurta": {"required": ["yumurta"]},
+    "kiyma": {"required": ["kiyma"]},
+    "tavuk": {"required": ["tavuk"]},
+    "elma": {"required": ["elma"]},
+    "kefir": {"required": ["kefir"]},
+    "yogurt": {"required": ["yogurt"]},
+    "labne": {"required": ["labne"]},
+    "salca": {"required": ["salca"]},
+    "makarna": {"required": ["makarna"]},
+    "kabartma_tozu": {"required": ["kabartma", "tozu"]},
+    "cola_zero": {"required": ["cola", "zero"]},
+    "kahve": {"required": ["kahve"]},
+}
+
+
+def word_matches_product_word(requested_word: str, product_word: str) -> bool:
+    requested_word = normalize_text(requested_word)
+    product_word = normalize_text(product_word)
+
+    if not requested_word or not product_word:
+        return False
+    if requested_word == product_word:
+        return True
+
+    allowed_suffixes = [
+        "lar",
+        "ler",
+        "i",
+        "u",
+        "a",
+        "e",
+        "da",
+        "de",
+        "dan",
+        "den",
+        "in",
+        "un",
+        "nin",
+        "nun",
+        "si",
+        "su",
+        "yi",
+        "yu",
+    ]
+    return any(product_word == requested_word + suffix for suffix in allowed_suffixes)
+
+
+def detect_product_type(text: str) -> Optional[str]:
+    words = tokenize(text)
+    if not words:
+        return None
+
+    if "meyve" in words and any(w in {"su", "suyu"} for w in words):
+        return None
+
+    ordered_types = [
+        "laktozsuz_sut",
+        "kabartma_tozu",
+        "cola_zero",
+        "yumurta",
+        "kiyma",
+        "kefir",
+        "yogurt",
+        "labne",
+        "salca",
+        "makarna",
+        "kahve",
+        "tavuk",
+        "elma",
+        "sut",
+        "su",
+    ]
+
+    for product_type in ordered_types:
+        required = PRODUCT_TYPES[product_type]["required"]
+        if all(
+            any(word_matches_product_word(required_word, word) for word in words)
+            for required_word in required
+        ):
+            return product_type
+    return None
+
 
 def is_same_product_category(query: str, product_name: str) -> bool:
-    """
-    Ürünün gerçekten aranan ürün kategorisine ait olup olmadığını kontrol eder.
-    """
-    product_type = detect_product_type(query)
-
-    if not product_type:
+    query_type = detect_product_type(query)
+    if query_type is None:
         return True
+    return query_type == detect_product_type(product_name)
 
-    rules = PRODUCT_TYPES.get(product_type)
-
-    if not rules:
-        return True
-
-    p = normalize_text(product_name)
-
-    # BLOCKED WORDS
-    for blocked_word in rules.get("blocked", []):
-        if blocked_word in p:
-            return False
-
-    # REQUIRED WORDS
-    required = rules.get("required", [])
-    for required_word in required:
-        if required_word not in p:
-            return False
-
-    # MUST HAVE
-    for must_word in rules.get("must_have", []):
-        if must_word not in p:
-            return False
-
-    # MUST HAVE ANY
-    must_have_any = rules.get("must_have_any", [])
-    if must_have_any:
-        if not any(word in p for word in must_have_any):
-            return False
-
-    return True
-
-# ============================================================
-# BRAND DETECTION
-# ============================================================
 
 KNOWN_BRANDS = [
-    "sutash",
+    "sutas",
     "pinar",
     "sek",
     "icim",
@@ -340,443 +310,582 @@ KNOWN_BRANDS = [
     "ulker",
     "eker",
     "yorsan",
+    "aytac",
+    "hamidiye",
 ]
 
-def detect_brand(text: str):
-    text = normalize_text(text)
-    found_brands = []
 
-    for brand in KNOWN_BRANDS:
-        brand_normalized = normalize_text(brand)
-        if brand_normalized in text:
-            found_brands.append(brand)
+def contains_phrase_words(text: str, phrase: str) -> bool:
+    text_words = tokenize(text)
+    phrase_words = tokenize(phrase)
+    if not phrase_words:
+        return False
 
-    return found_brands
+    size = len(phrase_words)
+    for i in range(len(text_words) - size + 1):
+        if text_words[i : i + size] == phrase_words:
+            return True
+    return False
 
-# ============================================================
-# QUERY KEYWORDS
-# ============================================================
+
+def detect_brand(text: str) -> List[str]:
+    return [brand for brand in KNOWN_BRANDS if contains_phrase_words(text, brand)]
+
 
 STOP_WORDS = {
+    "bir",
+    "iki",
+    "uc",
+    "dort",
+    "bes",
+    "adet",
+    "paket",
+    "paketi",
+    "tane",
+    "gram",
+    "gr",
+    "g",
+    "kg",
+    "kilo",
     "litre",
     "liter",
-    "kilo",
-    "gram",
-    "paket",
-    "adet",
     "lt",
+    "l",
     "ml",
-    "kg",
-    "gr",
-    "bir",
-    "ve",
-    "ile",
-    "orta",
-    "buyuk",
-    "kucuk",
 }
 
-def get_meaningful_tokens(query: str):
-    tokens = tokenize(query)
-    result = []
 
-    for token in tokens:
-        if token in STOP_WORDS:
+def get_meaningful_tokens(text: str) -> List[str]:
+    result = []
+    for token in tokenize(text):
+        if token in STOP_WORDS or token.isdigit():
             continue
-        if token.isdigit():
+        if re.fullmatch(r"\d+(?:li|lu)", token):
             continue
         result.append(token)
-
     return result
 
-# ============================================================
-# EXACT MATCH
-# ============================================================
 
-def is_strict_match(query: str, product_name: str) -> bool:
-    """
-    TAM EŞLEŞME
-    """
-    q = normalize_text(query)
-    p = normalize_text(product_name)
+def get_required_product_words(query: str) -> List[str]:
+    if not query:
+        return []
 
-    # 1. CATEGORY CHECK
-    if not is_same_product_category(q, p):
+    clean_query = str(query)
+    clean_query = re.sub(
+        r"(?<!\d)\d{1,3}\s*['’]?\s*(?:li|lu)\b",
+        " ",
+        clean_query,
+        flags=re.IGNORECASE,
+    )
+    clean_query = re.sub(
+        r"(?<!\d)\d{1,3}\s*adet\b",
+        " ",
+        clean_query,
+        flags=re.IGNORECASE,
+    )
+    clean_query = re.sub(
+        r"(?<!\d)\d+(?:[\.,]\d+)?\s*(?:ml|l|lt|litre|liter|g|gr|gram|kg|kilo)\b",
+        " ",
+        clean_query,
+        flags=re.IGNORECASE,
+    )
+    return get_meaningful_tokens(clean_query)
+
+
+def has_required_product_words(query: str, product_name: str) -> bool:
+    required_words = get_required_product_words(query)
+    product_words = tokenize(product_name)
+
+    if not required_words:
+        return True
+    if not product_words:
         return False
 
-    # 2. CRITICAL FEATURES
-    critical_features = [
-        "laktozsuz",
-        "organik",
-        "sekersiz",
-        "suzme",
-        "zero",
-        "proteinli",
-        "glutensiz",
-    ]
-
-    for feature in critical_features:
-        query_has = feature in q
-        product_has = feature in p
-        if query_has and not product_has:
-            return False
-
-    # 3. BRAND CHECK
-    query_brands = detect_brand(q)
-    if query_brands:
-        product_brands = detect_brand(p)
+    for requested_word in required_words:
         if not any(
-            normalize_text(brand) in [
-                normalize_text(product_brand)
-                for product_brand in product_brands
-            ]
-            for brand in query_brands
+            word_matches_product_word(requested_word, product_word)
+            for product_word in product_words
         ):
             return False
-
-    # 4. IMPORTANT TOKENS
-    query_tokens = get_meaningful_tokens(q)
-    product_type = detect_product_type(q)
-    category_words = set()
-
-    if product_type:
-        rules = PRODUCT_TYPES.get(product_type, {})
-        category_words.update(rules.get("required", []))
-        category_words.update(rules.get("must_have", []))
-
-    important_tokens = []
-    for token in query_tokens:
-        if token in category_words:
-            continue
-        if len(token) >= 3:
-            important_tokens.append(token)
-
-    for token in important_tokens:
-        if token not in p:
-            synonyms = {
-                "coca": ["coca"],
-                "cola": ["cola"],
-                "salca": ["salca"],
-                "yogurt": ["yogurt"],
-            }
-            allowed = synonyms.get(token)
-            if allowed:
-                if not any(word in p for word in allowed):
-                    return False
-            else:
-                return False
-
-    # 5. SIZE CHECK
-    req_val, req_unit = extract_size_value(q)
-    prod_val, prod_unit = extract_size_value(p)
-
-    if req_val is not None and req_unit is not None:
-        if prod_val is None:
-            return False
-        if prod_unit != req_unit:
-            return False
-        # %10 tolerans
-        tolerance = req_val * 0.10
-        if abs(req_val - prod_val) > tolerance:
-            return False
-
-    # 6. AROMA CHECK
-    aromas = [
-        "kavun",
-        "cilek",
-        "muz",
-        "kakao",
-        "cikolata",
-        "findik",
-        "vanilya",
-        "ananas",
-        "portakal",
-        "seftali",
-        "karadut",
-    ]
-
-    for aroma in aromas:
-        if aroma in p and aroma not in q:
-            return False
-
     return True
 
-# ============================================================
-# ALTERNATIVE / SUBSTITUTE MATCH
-# ============================================================
+
+CRITICAL_FEATURES = [
+    "laktozsuz",
+    "organik",
+    "sekersiz",
+    "suzme",
+    "zero",
+    "proteinli",
+    "glutensiz",
+    "light",
+    "tam yagli",
+    "yarim yagli",
+]
+
+
+def critical_features_match(query: str, product_name: str) -> bool:
+    query_normalized = normalize_text(query)
+    product_normalized = normalize_text(product_name)
+
+    for feature in CRITICAL_FEATURES:
+        normalized_feature = normalize_text(feature)
+        if normalized_feature in query_normalized and normalized_feature not in product_normalized:
+            return False
+    return True
+
+
+AROMA_WORDS = [
+    "cilek",
+    "muz",
+    "vanilya",
+    "kakao",
+    "cikolata",
+    "karamel",
+    "kahve",
+    "findik",
+    "badem",
+    "meyveli",
+    "orman meyveli",
+]
+
+
+def aroma_match(query: str, product_name: str) -> bool:
+    query_normalized = normalize_text(query)
+    product_normalized = normalize_text(product_name)
+
+    query_aromas = [
+        normalize_text(aroma)
+        for aroma in AROMA_WORDS
+        if normalize_text(aroma) in query_normalized
+    ]
+
+    if not query_aromas:
+        return not any(normalize_text(aroma) in product_normalized for aroma in AROMA_WORDS)
+
+    return all(aroma in product_normalized for aroma in query_aromas)
+
+
+def exact_size_match(query: str, product_name: str) -> bool:
+    requested_value, requested_unit = extract_size_value(query)
+    if requested_value is None:
+        return True
+
+    product_value, product_unit = extract_size_value(product_name)
+    if product_value is None or requested_unit != product_unit:
+        return False
+    return abs(requested_value - product_value) <= 0.001
+
+
+def exact_count_match(query: str, product_name: str) -> bool:
+    requested_count = extract_count_value(query)
+    if requested_count is None:
+        return True
+
+    product_count = extract_count_value(product_name)
+    return product_count is not None and requested_count == product_count
+
+
+def exact_brand_match(query: str, product_name: str) -> bool:
+    query_brands = detect_brand(query)
+    if not query_brands:
+        return True
+    product_brands = detect_brand(product_name)
+    return bool(set(query_brands).intersection(product_brands))
+
+
+def is_strict_match(query: str, product_name: str) -> bool:
+    if not query or not product_name:
+        return False
+    if not has_required_product_words(query, product_name):
+        return False
+    if not is_same_product_category(query, product_name):
+        return False
+    if not critical_features_match(query, product_name):
+        return False
+    if not exact_brand_match(query, product_name):
+        return False
+    if not exact_size_match(query, product_name):
+        return False
+    if not exact_count_match(query, product_name):
+        return False
+    if not aroma_match(query, product_name):
+        return False
+    return True
+
 
 def is_alternative_match(query: str, product_name: str) -> bool:
-    """
-    MUADİL ÜRÜN
-    """
-    q = normalize_text(query)
-    p = normalize_text(product_name)
-
-    # 1. SAME CATEGORY IS MANDATORY
-    if not is_same_product_category(q, p):
+    if not query or not product_name:
         return False
-
-    # 2. CRITICAL FEATURES MUST NOT CHANGE
-    critical_features = [
-        "laktozsuz",
-        "glutensiz",
-        "sekersiz",
-        "zero",
-    ]
-
-    for feature in critical_features:
-        if feature in q and feature not in p:
-            return False
-
-    # 3. COLA ZERO SPECIAL PROTECTION
-    product_type = detect_product_type(q)
-    if product_type == "cola_zero":
-        if "zero" not in p and "sugar" not in p:
-            return False
-
-    # 4. SALCA SPECIAL PROTECTION
-    if product_type == "salca":
-        blocked = [
-            "pure",
-            "sos",
-            "corba",
-            "harc",
-        ]
-        if any(word in p for word in blocked):
-            return False
-
+    if not has_required_product_words(query, product_name):
+        return False
+    if not is_same_product_category(query, product_name):
+        return False
+    if not exact_size_match(query, product_name):
+        return False
+    if not exact_count_match(query, product_name):
+        return False
     return True
 
-# ============================================================
-# MATCH SCORE
-# ============================================================
 
-def calculate_match_score(query: str, product_name: str):
-    """
-    Sonuçları benzerliğe göre sıralamak için skor üretir.
-    """
-    q = normalize_text(query)
-    p = normalize_text(product_name)
+def calculate_match_score(query: str, product_name: str) -> int:
+    if not has_required_product_words(query, product_name):
+        return 0
 
     score = 0
+    query_tokens = set(get_meaningful_tokens(query))
+    product_tokens = set(tokenize(product_name))
 
-    # Aynı kategori
-    if is_same_product_category(q, p):
+    for required_word in get_required_product_words(query):
+        if any(
+            word_matches_product_word(required_word, product_word)
+            for product_word in product_tokens
+        ):
+            score += 100
+
+    if is_same_product_category(query, product_name):
         score += 50
 
-    # Ortak kelimeler
-    query_tokens = set(get_meaningful_tokens(q))
-    product_tokens = set(tokenize(p))
-    common_tokens = query_tokens.intersection(product_tokens)
-    score += len(common_tokens) * 10
+    score += len(query_tokens & product_tokens) * 10
 
-    # Aynı marka
-    query_brands = detect_brand(q)
-    product_brands = detect_brand(p)
+    query_brands = detect_brand(query)
+    product_brands = detect_brand(product_name)
+    if query_brands and set(query_brands).intersection(product_brands):
+        score += 30
 
-    if query_brands and product_brands:
-        if set(query_brands).intersection(set(product_brands)):
-            score += 30
+    requested_size, _ = extract_size_value(query)
+    if requested_size is not None and exact_size_match(query, product_name):
+        score += 25
 
-    # Aynı boyut
-    req_val, req_unit = extract_size_value(q)
-    prod_val, prod_unit = extract_size_value(p)
+    requested_count = extract_count_value(query)
+    if requested_count is not None and exact_count_match(query, product_name):
+        score += 25
 
-    if (
-        req_val is not None
-        and prod_val is not None
-        and req_unit == prod_unit
-    ):
-        difference = abs(req_val - prod_val)
-        if difference < 0.01:
-            score += 25
-        elif difference <= req_val * 0.20:
-            score += 10
+    if critical_features_match(query, product_name):
+        score += 20
+    if aroma_match(query, product_name):
+        score += 10
 
     return score
 
-# ============================================================
-# BUILD OPTIONS
-# ============================================================
 
-def build_options(products, market_name, original_item):
-    strict_options = []
-    alternative_options = []
+def get_match_info(
+    query: str,
+    product_name: str,
+    strict_match: bool,
+    alternative_match: bool,
+) -> Dict[str, str]:
+    if strict_match:
+        return {"label": "Tam eşleşme", "level": "exact"}
 
-    if not isinstance(products, list):
-        return [], []
+    if alternative_match:
+        if (
+            critical_features_match(query, product_name)
+            and exact_brand_match(query, product_name)
+            and aroma_match(query, product_name)
+        ):
+            return {"label": "Yakın eşleşme", "level": "near"}
+        return {"label": "Alternatif", "level": "alternative"}
 
-    seen_products = set()
+    return {"label": "Eşleşmiyor", "level": "invalid"}
+
+
+def safe_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+
+    try:
+        if isinstance(value, str):
+            clean = value.replace("₺", "").replace("TL", "").replace("tl", "").strip()
+            if "." in clean and "," in clean:
+                clean = clean.replace(".", "").replace(",", ".")
+            else:
+                clean = clean.replace(",", ".")
+            return float(clean)
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_product_name(product: Dict) -> str:
+    return str(
+        product.get("product_name")
+        or product.get("name")
+        or product.get("title")
+        or ""
+    ).strip()
+
+
+def get_product_price(product: Dict) -> Optional[float]:
+    price = safe_float(product.get("price"))
+    if price is None or price <= 0:
+        return None
+    return price
+
+
+def build_options(
+    products: List[Dict],
+    market_name: str,
+    original_item: str,
+) -> Tuple[List[Dict], List[Dict]]:
+    strict_options: List[Dict] = []
+    alternative_options: List[Dict] = []
+
+    print(f"\n🔍 BUILD OPTIONS | {market_name} | Aranan: {original_item}")
+    print(f"📦 Gelen ürün sayısı: {len(products)}")
 
     for index, product in enumerate(products):
         if not isinstance(product, dict):
             continue
 
-        product_name = (
-            product.get("product_name")
-            or product.get("name")
-            or product.get("title")
-            or ""
-        ).strip()
-
+        product_name = get_product_name(product)
         if not product_name:
             continue
 
-        try:
-            price = float(product.get("price") or 0)
-        except (TypeError, ValueError):
+        price = get_product_price(product)
+        if price is None:
             continue
 
-        if price <= 0:
+        strict_match = is_strict_match(original_item, product_name)
+        alternative_match = False
+        if not strict_match:
+            alternative_match = is_alternative_match(original_item, product_name)
+
+        if not strict_match and not alternative_match:
             continue
 
-        # Duplicate engelleme
-        duplicate_key = (
-            normalize_text(product_name),
-            round(price, 2),
-            market_name,
+        match_info = get_match_info(
+            original_item,
+            product_name,
+            strict_match,
+            alternative_match,
         )
-
-        if duplicate_key in seen_products:
-            continue
-
-        seen_products.add(duplicate_key)
+        internal_score = calculate_match_score(original_item, product_name)
+        product_id = product.get("product_id") or product.get("id")
 
         item_obj = {
-            "id": f"{market_name}-{original_item}-{index}",
+            "id": product_id or f"{market_name}-{index}-{normalize_text(product_name)}",
+            "product_id": product_id,
             "product_name": product_name,
+            "name": product_name,
             "price": round(price, 2),
             "amount": product.get("amount"),
+            "quantity": product.get("quantity"),
             "unit": product.get("unit"),
             "market": market_name,
             "source": product.get("source", "live"),
-            "product_id": product.get("product_id"),
-            "match_score": calculate_match_score(
-                original_item,
-                product_name,
-            ),
+            "url": product.get("url"),
+            "image": product.get("image") or product.get("image_url"),
+            "brand": product.get("brand"),
+            "match_label": match_info["label"],
+            "match_level": match_info["level"],
+            "_internal_score": internal_score,
         }
 
-        # EXACT MATCH
-        if is_strict_match(original_item, product_name):
-            item_obj["match_type"] = "exact"
+        if strict_match:
             strict_options.append(item_obj)
-            continue
-
-        # ALTERNATIVE MATCH
-        if is_alternative_match(original_item, product_name):
-            item_obj["match_type"] = "alternative"
+        else:
             alternative_options.append(item_obj)
 
-    strict_options.sort(
-        key=lambda x: (
-            -x["match_score"],
-            x["price"],
-        )
-    )
+    strict_options.sort(key=lambda item: (-item["_internal_score"], item["price"]))
+    alternative_options.sort(key=lambda item: (-item["_internal_score"], item["price"]))
 
-    alternative_options.sort(
-        key=lambda x: (
-            -x["match_score"],
-            x["price"],
-        )
+    for item in strict_options + alternative_options:
+        item.pop("_internal_score", None)
+
+    print(
+        f"📊 {market_name} / {original_item} -> "
+        f"STRICT: {len(strict_options)} | ALTERNATİF: {len(alternative_options)}"
     )
+    if strict_options:
+        best = strict_options[0]
+        print(f"🏆 EN İYİ STRICT: {best['product_name']} - {best['price']} TL")
 
     return strict_options, alternative_options
 
-# ============================================================
-# OPTIMIZE BASKET
-# ============================================================
+
+def parse_user_items(user_input: str) -> List[str]:
+    if not user_input:
+        return []
+
+    text = str(user_input).strip()
+    raw_items = re.split(r"[\n\r,;]+", text)
+    items: List[str] = []
+
+    for raw_item in raw_items:
+        item = raw_item.strip()
+        if not item:
+            continue
+
+        item = re.sub(r"^\s*[-•*]+\s*", "", item)
+        item = re.sub(r"^\s*\d+\s*[\.\)]\s*", "", item)
+        item = item.strip()
+
+        if item:
+            items.append(item)
+
+    return items
+
+
+def extract_market_products(result: Any) -> List[Dict]:
+    if result is None:
+        return []
+
+    if isinstance(result, list):
+        return [product for product in result if isinstance(product, dict)]
+
+    if not isinstance(result, dict):
+        return []
+
+    for key in ["results", "products", "items"]:
+        value = result.get(key)
+        if isinstance(value, list):
+            return [product for product in value if isinstance(product, dict)]
+
+    data = result.get("data")
+    if isinstance(data, list):
+        return [product for product in data if isinstance(product, dict)]
+
+    if isinstance(data, dict):
+        for key in [
+            "results",
+            "products",
+            "items",
+            "storeProductInfos",
+            "productInfos",
+            "content",
+        ]:
+            value = data.get(key)
+            if isinstance(value, list):
+                return [product for product in value if isinstance(product, dict)]
+
+    return []
+
+
+def get_cheapest_option(options: List[Dict]) -> Optional[Dict]:
+    if not options:
+        return None
+    return min(options, key=lambda item: item["price"])
+
+
+@app.get("/")
+def root():
+    return {
+        "status": "ok",
+        "app": "netSepet",
+        "markets": list(MARKETS.keys()),
+    }
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "markets": list(MARKETS.keys()),
+    }
+
 
 @app.post("/api/optimize-basket")
 def optimize_basket(request: BasketRequest):
-    items = [
-        item.strip()
-        for item in request.user_input.split(",")
-        if item.strip()
-    ]
+    user_input = (request.user_input or "").strip()
 
-    if not items:
+    if not user_input:
         return {
             "status": "error",
-            "message": "En az bir ürün yazmalısınız.",
+            "message": "Alışveriş listesi boş.",
+            "analysis": {
+                "requested_items": [],
+                "single_market_options": {},
+                "markets": list(MARKETS.keys()),
+            },
         }
 
-    market_data = {
-        market_name: []
-        for market_name in MARKETS
+    items = parse_user_items(user_input)
+
+    print("\n==============================================")
+    print("🛒 NETSEPET SEPET OPTİMİZASYONU")
+    print("==============================================")
+    print("📥 GELEN HAM METİN:")
+    print(repr(user_input))
+    print("📋 AYRILAN ÜRÜNLER:", items)
+    print("🔢 ÜRÜN SAYISI:", len(items))
+
+    market_data: Dict[str, Dict[str, Dict[str, List[Dict]]]] = {
+        market_name: {} for market_name in MARKETS
     }
 
-    # SEARCH PRODUCTS
     for original_item in items:
+        search_query = build_market_search_query(original_item)
+        print(f"\n🔎 ORİJİNAL ARAMA: {original_item} -> MARKET SORGUSU: {search_query}")
+
         for market_name, search_function in MARKETS.items():
             try:
-                result = search_function(original_item)
-            except Exception as e:
-                result = {
-                    "success": False,
-                    "market": market_name,
-                    "query": original_item,
-                    "results": [],
-                    "message": str(e),
+                print(f"🏪 {market_name} aranıyor...")
+                result = search_function(search_query)
+                products = extract_market_products(result)
+                strict_options, alternative_options = build_options(
+                    products,
+                    market_name,
+                    original_item,
+                )
+                market_data[market_name][original_item] = {
+                    "options": strict_options,
+                    "alternatives": alternative_options,
+                }
+            except Exception as error:
+                print(f"❌ {market_name} ARAMA HATASI: {error}")
+                market_data[market_name][original_item] = {
+                    "options": [],
+                    "alternatives": [],
                 }
 
-            products = (
-                result.get("results", [])
-                if isinstance(result, dict)
-                else []
-            )
+    # ========================================================
+    # SINGLE MARKET OPTIONS
+    # ========================================================
+    single_market_options: Dict[str, Dict[str, Any]] = {}
 
-            strict_opts, alt_opts = build_options(
-                products,
-                market_name,
+    for market_name in MARKETS:
+        basket_items: List[Dict] = []
+        selected_items: List[Dict] = []
+        missing_items: List[str] = []
+        total = 0.0
+
+        for original_item in items:
+            item_data = market_data.get(market_name, {}).get(
                 original_item,
+                {"options": [], "alternatives": []},
+            )
+            strict_options = item_data.get("options", [])
+            alternative_options = item_data.get("alternatives", [])
+
+            # Ürün karşılaştırma: her istek ayrı bir kayıt olarak korunur.
+            basket_items.append(
+                {
+                    "item": original_item,
+                    "item_name": original_item,
+                    "original_item": original_item,
+                    "requested_item": original_item,
+                    "options": strict_options,
+                    "alternatives": alternative_options,
+                }
             )
 
-            market_data[market_name].append({
-                "item": original_item,
-                "options": strict_opts,
-                "alternatives": alt_opts,
-                "cheapest": (
-                    min(strict_opts, key=lambda x: x["price"])
-                    if strict_opts
-                    else None
-                ),
-            })
-
-    # SINGLE MARKET BASKETS
-    single_market_options = {}
-
-    for market_name, basket_items in market_data.items():
-        total = 0
-        selected_items = []
-        missing_items = []
-
-        for basket_item in basket_items:
-            cheapest = basket_item.get("cheapest")
-
-            if not cheapest:
-                missing_items.append(
-                    basket_item["item"]
-                )
+            # Tek market sepetine yalnızca strict ürün otomatik girer.
+            cheapest = get_cheapest_option(strict_options)
+            if cheapest is None:
+                missing_items.append(original_item)
                 continue
 
-            price = float(
-                cheapest.get("price") or 0
-            )
+            selected_item = dict(cheapest)
+            selected_item["item"] = original_item
+            selected_item["item_name"] = original_item
+            selected_item["original_item"] = original_item
+            selected_item["requested_item"] = original_item
+            selected_items.append(selected_item)
+            total += float(selected_item["price"])
 
-            total += price
-
-            selected_items.append({
-                "item": basket_item["item"],
-                "product_name": cheapest.get(
-                    "product_name"
-                ),
-                "price": round(price, 2),
-                "market": market_name,
-                "match_type": "exact",
-            })
-
+        # Bu blok original_item döngüsünün DIŞINDA,
+        # market_name döngüsünün İÇİNDE olmalı.
         single_market_options[market_name] = {
             "items": basket_items,
             "cheapest_items": selected_items,
@@ -785,19 +894,171 @@ def optimize_basket(request: BasketRequest):
             "complete": len(missing_items) == 0,
         }
 
-    # RESPONSE
-    return {
+        print(f"\n🛒 {market_name} SEPETİ")
+        print(f"📦 İstenen ürün sayısı: {len(items)}")
+        print(f"✅ Sepete eklenen: {len(selected_items)}")
+        print(f"❌ Bulunamayan: {len(missing_items)}")
+        print(f"💰 Toplam: {round(total, 2)} TL")
+
+    # ========================================================
+    # KARMA SEPET
+    # ========================================================
+    mixed_items: List[Dict] = []
+    mixed_missing_items: List[str] = []
+    mixed_total = 0.0
+
+    for original_item in items:
+        all_strict_options: List[Dict] = []
+
+        for market_name in MARKETS:
+            item_data = market_data.get(market_name, {}).get(original_item, {})
+            all_strict_options.extend(item_data.get("options", []))
+
+        cheapest = get_cheapest_option(all_strict_options)
+        if cheapest is None:
+            mixed_missing_items.append(original_item)
+            continue
+
+        selected = dict(cheapest)
+        selected["item"] = original_item
+        selected["item_name"] = original_item
+        selected["original_item"] = original_item
+        selected["requested_item"] = original_item
+        mixed_items.append(selected)
+        mixed_total += float(selected["price"])
+
+    mixed_market_option = {
+        "items": mixed_items,
+        "cheapest_items": mixed_items,
+        "total": round(mixed_total, 2),
+        "missing_items": mixed_missing_items,
+        "complete": len(mixed_missing_items) == 0,
+    }
+
+    response = {
         "status": "success",
         "analysis": {
-            "single_market_options": single_market_options,
+            "requested_items": items,
             "markets": list(MARKETS.keys()),
+            "single_market_options": single_market_options,
+            "mixed_market_option": mixed_market_option,
         },
     }
 
-@app.get("/")
-def root():
-    return {
-        "status": "ok",
-        "message": "NetSepet API çalışıyor.",
-        "markets": list(MARKETS.keys()),
-    }
+    print("\n✅ OPTİMİZASYON TAMAMLANDI")
+    print("==============================================\n")
+    return response
+
+
+
+def ai_items_to_search_strings(ai_items: List[Dict]) -> List[str]:
+    result: List[str] = []
+
+    for item in ai_items:
+        if not isinstance(item, dict):
+            continue
+
+        product = str(item.get("product") or "").strip()
+        if not product:
+            continue
+
+        brand = str(item.get("brand") or "").strip()
+        features = item.get("features") or []
+
+        if not isinstance(features, list):
+            features = []
+
+        features = [
+            str(feature).strip()
+            for feature in features
+            if str(feature).strip()
+        ]
+
+        quantity = item.get("quantity")
+        unit = str(item.get("unit") or "").strip().lower()
+
+        name_parts: List[str] = []
+
+        if brand:
+            name_parts.append(brand)
+
+        name_parts.extend(features)
+        name_parts.append(product)
+
+        product_text = " ".join(name_parts).strip()
+
+        if unit in {"adet", "ad"} and quantity is not None:
+            try:
+                count = int(float(quantity))
+                result.append(f"{count}li {product_text}")
+                continue
+            except (TypeError, ValueError):
+                pass
+
+        if unit in {"l", "lt", "litre", "liter"} and quantity is not None:
+            result.append(f"{quantity} litre {product_text}")
+            continue
+
+        if unit in {"kg", "kilo"} and quantity is not None:
+            result.append(f"{quantity} kg {product_text}")
+            continue
+
+        if unit in {"g", "gr", "gram"} and quantity is not None:
+            result.append(f"{quantity} gram {product_text}")
+            continue
+
+        if unit == "ml" and quantity is not None:
+            result.append(f"{quantity} ml {product_text}")
+            continue
+
+        result.append(product_text)
+
+    return result
+
+
+@app.post("/api/ai-optimize")
+def ai_optimize_basket(request: BasketRequest):
+    user_input = (request.user_input or "").strip()
+
+    if not user_input:
+        return {
+            "status": "error",
+            "message": "Alışveriş listesi boş.",
+        }
+
+    try:
+        ai_items = parse_shopping_list_with_gemini(user_input)
+        parsed_items = ai_items_to_search_strings(ai_items)
+
+        if not parsed_items:
+            return {
+                "status": "error",
+                "message": "AI herhangi bir ürün algılayamadı.",
+                "ai_items": ai_items,
+            }
+
+        print("\n==============================================")
+        print("🤖 NETSEPET AI OPTİMİZASYONU")
+        print("==============================================")
+        print("📥 Kullanıcı:", user_input)
+        print("🧠 Gemini:", ai_items)
+        print("🔄 Matcher formatı:", parsed_items)
+
+        normalized_input = ", ".join(parsed_items)
+        result = optimize_basket(BasketRequest(user_input=normalized_input))
+
+        if isinstance(result, dict):
+            result["ai"] = {
+                "original_input": user_input,
+                "parsed_items": ai_items,
+                "search_items": parsed_items,
+            }
+
+        return result
+
+    except Exception as error:
+        print("❌ AI OPTİMİZASYON HATASI:", error)
+        return {
+            "status": "error",
+            "message": "AI sepet optimizasyonu sırasında hata oluştu.",
+        }
