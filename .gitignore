@@ -51,3 +51,46 @@ node_modules/
 # Local backups
 *.backup-*
 *.before-*
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Dependencies and build files
+node_modules/
+.next/
+dist/
+build/
+
+# Local backups
+*.backup*
+*.save
+*.failed-*
+*.WORKING-*
+*.before-*
+
+# Environment files
+.env
+.env.*
+!.env.example
+*.backup
+*.backup*
+*.failed*
+*.WORKING*
+*.save
+*.tsnasdlxkmqcw
+*.backup
+*.backup*
+*.failed*
+*.WORKING*
+*.save
+*.tsnasdlxkmqcw
+*.backup*
+*.failed*
+*.WORKING*
+*.save
+*.tsnasdlxkmqcw
+app/page.js.*
+backend/main.py.*

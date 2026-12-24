@@ -488,6 +488,107 @@ def extract_price_after_title(
     return None
 
 
+
+# =========================================================
+# ŞOK ÜRÜN GÖRSELİ
+# =========================================================
+
+def extract_image_near_title(
+    html: str,
+    title_position: int,
+):
+    """
+    Ürün başlığına en yakın ŞOK product-thumb görselini bulur.
+
+    ŞOK HTML örneği:
+      <img
+        src="https://images.ceptesok.com/...png"
+        alt="product-thumb"
+      />
+    """
+
+    if not html:
+        return None
+
+    # Ürün görseli genellikle başlıktan hemen önce aynı kartın
+    # içinde bulunuyor. Hem önceyi hem sonrayı kontrol ediyoruz.
+    window_start = max(
+        0,
+        title_position - 5000,
+    )
+
+    window_end = min(
+        len(html),
+        title_position + 5000,
+    )
+
+    fragment = html[
+        window_start:window_end
+    ]
+
+    candidates = []
+
+    for image_match in re.finditer(
+        r'<img\b[^>]*>',
+        fragment,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        tag = image_match.group(0)
+
+        # Ürün thumbnail olmayan site görsellerini alma.
+        if (
+            "product-thumb"
+            not in tag.lower()
+            and "images.ceptesok.com"
+            not in tag.lower()
+        ):
+            continue
+
+        src_match = re.search(
+            r'\bsrc=["\']([^"\']+)["\']',
+            tag,
+            re.IGNORECASE,
+        )
+
+        if not src_match:
+            continue
+
+        image_url = (
+            src_match
+            .group(1)
+            .strip()
+        )
+
+        if not image_url:
+            continue
+
+        absolute_position = (
+            window_start
+            + image_match.start()
+        )
+
+        distance = abs(
+            absolute_position
+            - title_position
+        )
+
+        candidates.append(
+            (
+                distance,
+                image_url,
+            )
+        )
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda item: item[0]
+    )
+
+    return candidates[0][1]
+
+
 # =========================================================
 # ÜRÜNLERİ ÇIKAR
 # =========================================================
@@ -545,6 +646,15 @@ def extract_products(html: str):
         # -------------------------------------------------
 
         url = extract_url_from_html(
+            html,
+            match.start(),
+        )
+
+        # -------------------------------------------------
+        # Ürün görseli
+        # -------------------------------------------------
+
+        image = extract_image_near_title(
             html,
             match.start(),
         )
@@ -610,6 +720,9 @@ def extract_products(html: str):
 
             "url":
                 url,
+
+            "image":
+                image,
 
             "fetched_at":
                 datetime.now(

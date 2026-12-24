@@ -6,20 +6,47 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from services.migros import search_migros
-from services.sok import search_sok
-from services.a101 import search_a101
-from services.macrocenter import search_macrocenter
 from services.gemini_parser import parse_shopping_list_with_gemini
+from services.market_fiyati import (
+    search_market_fiyati,
+    get_nearby_depots,
+)
 from typing import Dict, List
 
 
 
-MARKETS = {
-    "Migros": search_migros,
-    "ŞOK": search_sok,
-    "A101": search_a101,
-    "Macrocenter": search_macrocenter,
+# Market Fiyatı tek aktif ürün/fiyat sağlayıcısıdır.
+# Eski canlı market servisleri dosyalarda geri dönüş için korunur
+# fakat üretim akışında çağrılmaz.
+MARKETS = {}
+
+
+# ============================================================
+# MARKET FIYATI PROVIDER V1
+# ============================================================
+
+MARKET_FIYATI_MARKET_MAP = {
+    "a101": "A101",
+    "bim": "BİM",
+    "sok": "ŞOK",
+    "migros": "Migros",
+    "carrefour": "CarrefourSA",
+    "tarim_kredi": "Tarım Kredi",
+}
+
+MARKET_FIYATI_MARKETS = list(MARKET_FIYATI_MARKET_MAP.values())
+
+# ============================================================
+# NETSEPET ONLINE MARKETLER V1
+# Online optimizer bu listenin dışındaki marketleri kullanamaz.
+# Frontend filtresinden bağımsız backend güvenlik katmanıdır.
+# ============================================================
+
+ONLINE_MARKETS = {
+    "Migros",
+    "ŞOK",
+    "A101",
+    "CarrefourSA",
 }
 
 app = FastAPI(title="netSepet API", version="1.0.0")
@@ -35,6 +62,54 @@ app.add_middleware(
 
 class BasketRequest(BaseModel):
     user_input: str
+    latitude: float | None = None
+    longitude: float | None = None
+    distance: int = 1
+
+    # Frontend'de kullanıcının seçtiği marketler.
+    # None -> eski davranış: bütün marketler
+    # []   -> hiçbir market
+    selected_markets: list[str] | None = None
+
+    # Kullanıcının Market Sepetleri içinde yaptığı seçimler.
+    #
+    # quantity:
+    #   İstenen ürünün sepet genelindeki adedi.
+    #
+    # market/product_id/depot_id:
+    #   Kullanıcı belirli markette ürünü manuel değiştirdiyse
+    #   o marketteki seçimi sabitlemek için kullanılır.
+    manual_selections: list[dict] | None = None
+
+    # Kullanıcının alışveriş kanalı tercihi:
+    # store  -> mağazadan
+    # online -> online
+    # any    -> farketmez
+    #
+    # V1'de sadece taşınıyor; optimizer davranışı
+    # sonraki adımda bu alana göre ayrılacak.
+    shopping_mode: str = "any"
+
+    # Fiziksel alışverişte izin verilen maksimum
+    # market / şube sayısı.
+    #
+    # 1    -> yalnızca tek market
+    # 2    -> en fazla iki market
+    # None -> fark etmez
+    max_markets: int | None = None
+
+    # Online alışverişte izin verilen maksimum
+    # ayrı market siparişi.
+    #
+    # 1    -> tek marketten online sipariş
+    # 2    -> en fazla iki marketten sipariş
+    # None -> fark etmez
+    max_online_orders: int | None = None
+
+    # Online market teslimat ücretleri.
+    # Sadece frontend tarafından bilinen ücretler gelir.
+    # Eksik market = teslimat ücreti bilinmiyor.
+    delivery_fees: dict[str, float] | None = None
 
 class AIParseRequest(BaseModel):
     user_input: str
@@ -158,6 +233,34 @@ def extract_count_value(text: str) -> Optional[int]:
         return int(match.group(1))
 
     match = re.search(r"(?<!\d)(\d{1,3})\s*adet\b", raw)
+    if match:
+        return int(match.group(1))
+
+    # Çoklu paket formatları:
+    # 6x200 ml
+    # 6 x 200 ml
+    # 6*200 ml
+    # 6 × 200 ml
+    #
+    # İlk sayı paket içindeki adet sayısıdır.
+    match = re.search(
+        r"(?<!\d)(\d{1,3})\s*(?:x|\*|×)\s*\d+(?:[\.,]\d+)?\s*"
+        r"(?:ml|l|lt|litre|liter|g|gr|gram|kg|kilo)\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return int(match.group(1))
+
+    # Ters yazılan market formatı:
+    # 200 ml x 6 adet
+    match = re.search(
+        r"\d+(?:[\.,]\d+)?\s*"
+        r"(?:ml|l|lt|litre|liter|g|gr|gram|kg|kilo)\s*"
+        r"(?:x|\*|×)\s*(\d{1,3})(?:\s*adet)?\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
     if match:
         return int(match.group(1))
 
@@ -313,6 +416,7 @@ KNOWN_BRANDS = [
     "yorsan",
     "aytac",
     "hamidiye",
+    "familia",
 ]
 
 
@@ -467,34 +571,99 @@ def aroma_match(query: str, product_name: str) -> bool:
     return all(aroma in product_normalized for aroma in query_aromas)
 
 
-def exact_size_match(query: str, product_name: str) -> bool:
+def extract_product_package_size(
+    product_name: str,
+) -> Tuple[Optional[float], Optional[str]]:
+    """
+    Ürünün tek satın alınabilir paketindeki toplam miktarı döndürür.
+
+    Örnek:
+      6x200 ml -> 1.2 L
+      4 x 250 g -> 1 KG
+      1 L -> 1 L
+    """
+    if not product_name:
+        return None, None
+
+    raw = str(product_name).lower().replace(",", ".")
+
+    multipack_match = re.search(
+        r"(?<!\d)(\d{1,3})\s*(?:x|\*|×)\s*"
+        r"(\d+(?:\.\d+)?)\s*"
+        r"(ml|l|lt|litre|liter|g|gr|gram|kg|kilo)\b",
+        raw,
+        flags=re.IGNORECASE,
+    )
+
+    if multipack_match:
+        package_count = int(multipack_match.group(1))
+        amount = multipack_match.group(2)
+        unit = multipack_match.group(3)
+
+        item_value, item_unit = extract_size_value(
+            f"{amount} {unit}"
+        )
+
+        if item_value is not None and item_unit:
+            return (
+                float(package_count) * float(item_value),
+                item_unit,
+            )
+
+    return extract_size_value(product_name)
+
+
+def get_whole_package_multiplier(
+    requested_value: float,
+    package_value: float,
+) -> Optional[float]:
+    """
+    İstenen miktarı karşılamak için raftan alınması gereken en az
+    tam paket sayısını döndürür.
+
+    Örnek:
+      500 g istek + 400 g paket -> 2 paket
+      1 L istek + 600 ml paket  -> 2 paket
+      10 adet + 15'li paket     -> 1 paket
+    """
+    if requested_value <= 0 or package_value <= 0:
+        return None
+
+    ratio = requested_value / package_value
+    whole_packages = int(ratio)
+
+    if ratio - whole_packages > 0.000001:
+        whole_packages += 1
+
+    return float(max(1, whole_packages))
+
+
+def exact_size_match(
+    query: str,
+    product_name: str,
+) -> bool:
     requested_value, requested_unit = extract_size_value(query)
 
     if requested_value is None:
         return True
 
-    product_value, product_unit = extract_size_value(product_name)
+    product_value, product_unit = (
+        extract_product_package_size(product_name)
+    )
 
-    # Paketli ürün:
-    # 2 L istek + 1 L ürün = 2 paket
-    # 2 L istek + 500 ml ürün = 4 paket
     if product_value is not None:
         if requested_unit != product_unit:
             return False
 
-        if product_value <= 0:
-            return False
-
-        ratio = requested_value / product_value
-        rounded_ratio = round(ratio)
-
         return (
-            rounded_ratio >= 1
-            and abs(ratio - rounded_ratio) <= 0.001
+            get_whole_package_multiplier(
+                requested_value,
+                product_value,
+            )
+            is not None
         )
 
-    # Tartılarak KG ile satılan ürün:
-    # Örn. "Dana Kıymalık Kg"
+    # Tartılarak satılan KG ürünleri.
     raw_name = normalize_text(product_name)
 
     if requested_unit == "KG":
@@ -508,34 +677,44 @@ def get_purchase_multiplier(
     query: str,
     product_name: str,
 ) -> Optional[float]:
+    requested_count = extract_count_value(query)
+
+    # Adet talebi boyut talebinden önce değerlendirilir.
+    #
+    # Örnek:
+    #   10 adet yumurta + 6'lı paket  -> 2 paket
+    #   10 adet yumurta + 15'li paket -> 1 paket
+    if requested_count is not None:
+        product_count = extract_count_value(product_name)
+
+        if product_count is None or product_count <= 0:
+            return None
+
+        return get_whole_package_multiplier(
+            float(requested_count),
+            float(product_count),
+        )
+
     requested_value, requested_unit = extract_size_value(query)
 
-    # Kullanıcı miktar belirtmediyse 1 ürün.
     if requested_value is None:
         return 1.0
 
-    product_value, product_unit = extract_size_value(product_name)
+    product_value, product_unit = (
+        extract_product_package_size(product_name)
+    )
 
-    # Paketli ürün.
     if product_value is not None:
         if requested_unit != product_unit:
             return None
 
-        if product_value <= 0:
-            return None
+        return get_whole_package_multiplier(
+            requested_value,
+            product_value,
+        )
 
-        ratio = requested_value / product_value
-        rounded_ratio = round(ratio)
-
-        if (
-            rounded_ratio >= 1
-            and abs(ratio - rounded_ratio) <= 0.001
-        ):
-            return float(rounded_ratio)
-
-        return None
-
-    # Tartılarak KG ile satılan ürün.
+    # Tartılarak KG ile satılan ürün:
+    # 500 g istek -> 0.5 kg satın alma.
     raw_name = normalize_text(product_name)
 
     if requested_unit == "KG":
@@ -545,7 +724,10 @@ def get_purchase_multiplier(
     return None
 
 
-def exact_count_match(query: str, product_name: str) -> bool:
+def exact_count_match(
+    query: str,
+    product_name: str,
+) -> bool:
     requested_count = extract_count_value(query)
 
     if requested_count is None:
@@ -553,9 +735,15 @@ def exact_count_match(query: str, product_name: str) -> bool:
 
     product_count = extract_count_value(product_name)
 
+    if product_count is None or product_count <= 0:
+        return False
+
     return (
-        product_count is not None
-        and requested_count == product_count
+        get_whole_package_multiplier(
+            float(requested_count),
+            float(product_count),
+        )
+        is not None
     )
 
 
@@ -572,6 +760,371 @@ def exact_brand_match(query: str, product_name: str) -> bool:
     )
 
 
+# ============================================================
+# PRODUCT IDENTITY GUARD V1
+#
+# Kullanıcının istediği temel ürün kelimesi yalnızca başka bir
+# ürünün açıklaması / çeşidi / içeriği olarak geçiyorsa ürünü
+# otomatik sepete alma.
+#
+# Örnek:
+#   kıyma -> Dana Kıyma                         OK
+#   kıyma -> Dana Kuzu Kıyma                    OK
+#   kıyma -> Piliç Döner %60 Yaprak %40 Kıyma  RED
+#   kıyma -> Kıymalı Pide                       zaten lexical guard RED
+#
+# Aynı mekanizma:
+#   süt -> Sütlü Çikolata                       RED
+#   elma -> Elmalı Kurabiye                     RED
+#   tavuk -> Tavuklu Pizza                      RED
+# ============================================================
+
+PRODUCT_IDENTITY_CONFLICTS = {
+    "kıyma": {
+        "döner",
+        "doner",
+        "pide",
+        "börek",
+        "borek",
+        "pizza",
+        "mantı",
+        "manti",
+        "lahmacun",
+        "köfte",
+        "kofte",
+        "harç",
+        "harc",
+        "çeşni",
+        "cesni",
+    },
+    "süt": {
+        "çikolata",
+        "cikolata",
+        "bisküvi",
+        "biskuvi",
+        "tatlı",
+        "tatli",
+        "puding",
+    },
+    "elma": {
+        "kurabiye",
+        "kek",
+        "pasta",
+        "turta",
+        "sirke",
+        "suyu",
+        "meyve suyu",
+    },
+    "tavuk": {
+        "pizza",
+        "sandviç",
+        "sandvic",
+        "çorba",
+        "corba",
+        "makarna",
+        "salata",
+        "döner",
+        "doner",
+    },
+}
+
+
+# Kullanıcının ana/generik ürün talebinin başka bir ürünün
+# aroması, içeriği veya çeşidi olarak kullanılmasını engeller.
+#
+# Örnek:
+#   elma  -> Elma                     OK
+#   elma  -> Elma Aromalı Şeker      RED
+#   tavuk -> Tavuk Göğsü              OK
+#   tavuk -> Tavuk Bulyon             RED
+#
+# Bu kelimeler tek başına yasak değildir. Yalnızca generik ana
+# ürün talebinde, ürünün başka bir işlenmiş ürün olduğunu
+# gösterdiklerinde identity guard tarafından kullanılır.
+GENERIC_PRODUCT_CONFLICTS = {
+    "kıyma": {
+        "döner", "doner", "pide", "börek", "borek",
+        "pizza", "mantı", "manti", "lahmacun",
+        "köfte", "kofte", "harç", "harc", "çeşni", "cesni",
+    },
+    "süt": {
+        "çikolata", "cikolata", "bisküvi", "biskuvi",
+        "tatlı", "tatli", "puding", "şeker", "seker",
+    },
+    "elma": {
+        "kurabiye", "kek", "pasta", "turta",
+        "sirke", "suyu", "şeker", "seker",
+        "sakız", "sakiz", "aromalı", "aromali",
+        "bebek", "mama", "püre", "pure",
+        "nektar", "komposto", "reçel", "recel",
+        "çay", "cay",
+        "içecek", "icecek",
+        "gazlı", "gazli",
+        "soda", "gazoz",
+        "şurup", "surup",
+        "çiğne", "cigne",
+        "şekerleme", "sekerleme",
+        "kuru meyve",
+        "kurutulmuş", "kurutulmus",
+        "meyve barı", "meyve bari",
+        "cips",
+    },
+    "tavuk": {
+        "pizza", "sandviç", "sandvic", "çorba", "corba",
+        "makarna", "salata", "döner", "doner",
+        "bulyon", "çeşni", "cesni",
+        "noodle", "erişte", "eriste",
+        "ciğer", "ciger",
+        "salam", "sosis", "sucuk",
+        "nugget", "burger",
+        "şinitzel", "sinitzel", "snitzel",
+    },
+}
+
+
+# ============================================================
+# CATEGORY FAMILY IDENTITY GUARD V1
+#
+# Market Fiyatı kategorisi yanlış verilmiş olsa bile taze ürün
+# talebine işlenmiş ürün, çiğ et talebine hazır yemek girmez.
+# ============================================================
+
+CATEGORY_FAMILY_CONFLICTS = [
+    (
+        {"meyve", "sebze"},
+        {
+            "sirke", "salça", "salca", "sos",
+            "suyu", "içecek", "icecek",
+            "cips", "çıtır", "citir",
+            "kurutulmuş", "kurutulmus",
+            "kuru meyve",
+            "püre", "pure",
+            "reçel", "recel", "marmelat",
+            "şeker", "seker", "şekerleme", "sekerleme",
+            "sakız", "sakiz",
+            "kek", "pasta", "turta",
+            "kurabiye", "bisküvi", "biskuvi",
+            "meyve barı", "meyve bari",
+        },
+    ),
+    (
+        {"beyaz et", "kırmızı et"},
+        {
+            "dürüm", "durum",
+            "tantuni",
+            "döner", "doner",
+            "pizza", "sandviç", "sandvic",
+            "burger", "hamburger",
+            "nugget",
+            "şinitzel", "sinitzel", "snitzel",
+            "bulyon",
+            "çorba", "corba",
+            "makarna", "noodle",
+            "hazır yemek", "hazir yemek",
+            "soslu", "sos",
+            "buffalo", "barbekü", "barbeku",
+            "marine", "marineli",
+            "kaplamalı", "kaplamali",
+            "pane",
+            "baharatlı", "baharatli",
+            "pişmiş", "pismis",
+            "füme", "fume",
+        },
+    ),
+    (
+        {"balık", "deniz ürünleri"},
+        {
+            "kraker",
+            "bisküvi", "biskuvi",
+            "şeker", "seker",
+            "oyuncak",
+        },
+    ),
+]
+
+
+def text_contains_conflict(
+    text: str,
+    conflict: str,
+) -> bool:
+    normalized_text = normalize_text(text)
+    normalized_conflict = normalize_text(conflict)
+
+    if not normalized_text or not normalized_conflict:
+        return False
+
+    if " " in normalized_conflict:
+        return normalized_conflict in normalized_text
+
+    return any(
+        word_matches_product_word(
+            normalized_conflict,
+            token,
+        )
+        for token in tokenize(normalized_text)
+    )
+
+
+def product_identity_match(
+    query: str,
+    product_name: str,
+) -> bool:
+    if not query or not product_name:
+        return False
+
+    normalized_query = normalize_text(query)
+    normalized_product = normalize_text(product_name)
+
+    query_tokens = set(tokenize(normalized_query))
+    product_tokens = set(tokenize(normalized_product))
+
+    # Önce merkezi kategori ailesi güvenlik kontrolü.
+    requested_intent, allowed_categories = (
+        detect_requested_category_intent(query)
+    )
+
+    normalized_allowed_categories = {
+        normalize_text(category)
+        for category in (allowed_categories or set())
+    }
+
+    for family_categories, conflicts in (
+        CATEGORY_FAMILY_CONFLICTS
+    ):
+        normalized_family_categories = {
+            normalize_text(category)
+            for category in family_categories
+        }
+
+        if not (
+            normalized_allowed_categories
+            & normalized_family_categories
+        ):
+            continue
+
+        # Kullanıcı bu işlenmiş ürün ailesini özellikle istediyse
+        # ham ürün korumasını bu aile için tamamen devre dışı bırak.
+        #
+        # Örnek:
+        #   tavuk        -> Tavuk Dürüm Tantuni  RED
+        #   tavuk dürüm  -> Tavuk Dürüm Tantuni  OK
+        explicitly_requested_processed_family = any(
+            text_contains_conflict(query, conflict)
+            for conflict in conflicts
+        )
+
+        if explicitly_requested_processed_family:
+            continue
+
+        for conflict in conflicts:
+            if text_contains_conflict(product_name, conflict):
+                return False
+
+    # Sadece kullanıcının gerçekten istediği ana ürünler
+    # için conflict kontrolü uygula.
+    #
+    # V2 generic guard varsa onu kullan. Eski sözlük yukarıda
+    # geriye dönük güvenlik amacıyla korunuyor.
+    identity_conflicts = GENERIC_PRODUCT_CONFLICTS
+
+    for requested_product, conflicts in (
+        identity_conflicts.items()
+    ):
+        normalized_requested = normalize_text(
+            requested_product
+        )
+
+        if normalized_requested not in query_tokens:
+            continue
+
+        for conflict in conflicts:
+            normalized_conflict = normalize_text(conflict)
+
+            # Kullanıcı türev ürünü özellikle istediyse engelleme.
+            #
+            # Örnek:
+            #   "elma"      -> Elma Suyu       RED
+            #   "elma suyu" -> Elma Suyu       OK
+            #   "tavuk"     -> Tavuk Döner     RED
+            #   "tavuk döner" -> Tavuk Döner   OK
+            if " " not in normalized_conflict:
+                conflict_requested = any(
+                    word_matches_product_word(
+                        normalized_conflict,
+                        query_token,
+                    )
+                    for query_token in query_tokens
+                )
+            else:
+                conflict_requested = (
+                    normalized_conflict in normalized_query
+                )
+
+            if conflict_requested:
+                continue
+
+            # Tek kelimelik conflict:
+            # exact token yanında Türkçe ekli biçimleri de yakala.
+            #
+            # Örn:
+            #   mama  -> maması
+            #   sirke -> sirkesi
+            if " " not in normalized_conflict:
+                if any(
+                    word_matches_product_word(
+                        normalized_conflict,
+                        product_token,
+                    )
+                    for product_token in product_tokens
+                ):
+                    return False
+
+            # Çok kelimelik conflict
+            elif normalized_conflict in normalized_product:
+                return False
+
+    return True
+
+
+def egg_subtype_match(
+    query: str,
+    product_name: str,
+) -> bool:
+    """
+    Normal 'yumurta' isteğinde bıldırcın yumurtasını otomatik
+    seçmez. Kullanıcı özellikle bıldırcın yumurtası isterse kabul
+    edilir.
+    """
+    query_normalized = normalize_text(query)
+    product_normalized = normalize_text(product_name)
+
+    query_tokens = set(tokenize(query_normalized))
+
+    if "yumurta" not in query_tokens:
+        return True
+
+    quail_requested = any(
+        word_matches_product_word(
+            "bildircin",
+            query_token,
+        )
+        for query_token in query_tokens
+    )
+
+    product_is_quail = any(
+        word_matches_product_word(
+            "bildircin",
+            product_token,
+        )
+        for product_token in tokenize(product_normalized)
+    )
+
+    if product_is_quail and not quail_requested:
+        return False
+
+    return True
+
+
 def is_strict_match(query: str, product_name: str) -> bool:
     if not query or not product_name:
         return False
@@ -580,6 +1133,12 @@ def is_strict_match(query: str, product_name: str) -> bool:
         return False
 
     if not is_same_product_category(query, product_name):
+        return False
+
+    if not product_identity_match(query, product_name):
+        return False
+
+    if not egg_subtype_match(query, product_name):
         return False
 
     if not critical_features_match(query, product_name):
@@ -608,6 +1167,12 @@ def is_alternative_match(query: str, product_name: str) -> bool:
         return False
 
     if not is_same_product_category(query, product_name):
+        return False
+
+    if not product_identity_match(query, product_name):
+        return False
+
+    if not egg_subtype_match(query, product_name):
         return False
 
     if not exact_size_match(query, product_name):
@@ -756,11 +1321,347 @@ def get_product_price(product: Dict) -> Optional[float]:
     return price
 
 
+# ============================================================
+# CENTRAL PRODUCT CATEGORY ENGINE V1
+#
+# Kurallar önem sırasına göre değerlendirilir.
+# İşlenmiş/özel ürün türleri temel üründen önce gelir:
+#
+#   domates salçası -> Salça
+#   domates         -> Sebze
+#   patates cipsi   -> Cips
+#   patates         -> Sebze
+# ============================================================
+
+PRODUCT_CATEGORY_INTENTS = [
+    # İşlenmiş ve özel ürünler
+    ("bebek maması", {"bebek mamaları"}),
+    ("meyve suyu", {"meyve suyu"}),
+    ("kuru meyve", {"kuru meyve", "kuruyemiş"}),
+    ("domates salçası", {"salça"}),
+    ("biber salçası", {"salça"}),
+    ("salça", {"salça"}),
+    ("sirke", {"ketçap mayonez sos ve sirkeler"}),
+    ("cips", {"cips"}),
+    ("kraker", {"bisküvi ve kraker"}),
+    ("bisküvi", {"bisküvi ve kraker"}),
+    ("çikolata", {"çikolata"}),
+    ("sakız", {"sakız", "şekerleme"}),
+    ("şekerleme", {"şekerleme"}),
+    ("noodle", {"hazır yemekler", "mantı makarna ve erişte"}),
+    ("hazır yemek", {"hazır yemekler"}),
+    ("ciğer", {"sakatat"}),
+    ("sakatat", {"sakatat"}),
+    ("sucuk", {"şarküteri"}),
+    ("salam", {"şarküteri"}),
+    ("sosis", {"şarküteri"}),
+    ("meyveli içecek", {"meyve suyu"}),
+    ("nektar", {"meyve suyu"}),
+
+    # Süt ürünleri ve kahvaltılık
+    ("süt", {"süt"}),
+    ("yoğurt", {"yoğurt"}),
+    ("peynir", {"peynir"}),
+    ("yumurta", {"yumurta"}),
+    ("tereyağı", {"tereyağı", "tereyağı ve margarin"}),
+    ("margarin", {"margarin", "tereyağı ve margarin"}),
+
+    # Et, tavuk ve balık
+    ("kıyma", {"kırmızı et"}),
+    ("kuşbaşı", {"kırmızı et"}),
+    ("dana", {"kırmızı et"}),
+    ("kuzu", {"kırmızı et"}),
+    ("tavuk", {"beyaz et"}),
+    ("piliç", {"beyaz et"}),
+    ("hindi", {"beyaz et"}),
+    ("balık", {"balık", "deniz ürünleri"}),
+
+    # Bakliyat ve temel gıda
+    ("pirinç", {"bakliyat"}),
+    ("bulgur", {"bakliyat"}),
+    ("mercimek", {"bakliyat"}),
+    ("nohut", {"bakliyat"}),
+    ("fasulye", {"bakliyat"}),
+    ("makarna", {"mantı makarna ve erişte"}),
+    ("erişte", {"mantı makarna ve erişte"}),
+    ("mantı", {"mantı makarna ve erişte"}),
+    ("un", {"un ve irmik"}),
+    ("irmik", {"un ve irmik"}),
+
+    # İçecek
+    ("meyve suyu", {"meyve suyu"}),
+    ("maden suyu", {"maden suyu", "soda"}),
+    ("soda", {"maden suyu", "soda"}),
+    ("su", {"su"}),
+    ("kola", {"gazlı içecek"}),
+    ("gazoz", {"gazlı içecek"}),
+    ("çay", {"çay"}),
+    ("kahve", {"kahve"}),
+
+    # Temizlik ve kişisel bakım
+    ("deterjan", {
+        "çamaşır temizlik ürünleri",
+        "bulaşık temizlik ürünleri",
+    }),
+    ("şampuan", {"saç bakım"}),
+    ("saç kremi", {"saç bakım"}),
+    ("diş macunu", {"ağız bakım"}),
+    ("sabun", {"banyo ve vücut bakım"}),
+
+    # Meyveler
+    ("elma", {"meyve"}),
+    ("armut", {"meyve"}),
+    ("muz", {"meyve"}),
+    ("portakal", {"meyve"}),
+    ("mandalina", {"meyve"}),
+    ("limon", {"meyve"}),
+    ("çilek", {"meyve"}),
+    ("kiraz", {"meyve"}),
+    ("vişne", {"meyve"}),
+    ("üzüm", {"meyve"}),
+    ("şeftali", {"meyve"}),
+    ("kayısı", {"meyve"}),
+    ("erik", {"meyve"}),
+    ("kivi", {"meyve"}),
+    ("nar", {"meyve"}),
+    ("karpuz", {"meyve"}),
+    ("kavun", {"meyve"}),
+
+    # Sebzeler
+    ("domates", {"sebze"}),
+    ("patates", {"sebze"}),
+    ("soğan", {"sebze"}),
+    ("sarımsak", {"sebze"}),
+    ("salatalık", {"sebze"}),
+    ("biber", {"sebze"}),
+    ("patlıcan", {"sebze"}),
+    ("kabak", {"sebze"}),
+    ("havuç", {"sebze"}),
+    ("ıspanak", {"sebze"}),
+    ("marul", {"sebze"}),
+    ("lahana", {"sebze"}),
+    ("brokoli", {"sebze"}),
+    ("karnabahar", {"sebze"}),
+    ("pırasa", {"sebze"}),
+]
+
+
+def query_contains_category_intent(
+    query: str,
+    intent: str,
+) -> bool:
+    query_tokens = tokenize(query)
+    intent_tokens = tokenize(intent)
+
+    if not query_tokens or not intent_tokens:
+        return False
+
+    return all(
+        any(
+            word_matches_product_word(
+                intent_token,
+                query_token,
+            )
+            for query_token in query_tokens
+        )
+        for intent_token in intent_tokens
+    )
+
+
+def category_name_matches(
+    actual_category: str,
+    allowed_category: str,
+) -> bool:
+    actual = normalize_text(actual_category)
+    allowed = normalize_text(allowed_category)
+
+    if not actual or not allowed:
+        return False
+
+    if actual == allowed:
+        return True
+
+    actual_tokens = tokenize(actual)
+    allowed_tokens = tokenize(allowed)
+
+    return all(
+        any(
+            word_matches_product_word(
+                allowed_token,
+                actual_token,
+            )
+            for actual_token in actual_tokens
+        )
+        for allowed_token in allowed_tokens
+    )
+
+
+def detect_requested_category_intent(
+    query: str,
+):
+    for intent, allowed_categories in (
+        PRODUCT_CATEGORY_INTENTS
+    ):
+        if query_contains_category_intent(
+            query,
+            intent,
+        ):
+            return intent, allowed_categories
+
+    return None, None
+
+
+def product_category_match(
+    query: str,
+    product: Dict,
+) -> bool:
+    """
+    Market Fiyatı ürününün ana kategorisini kullanıcının istediği
+    gerçek ürün türüyle karşılaştırır.
+
+    Tanımlı bir ürün niyeti yoksa mevcut metin eşleştirmesi korunur.
+    """
+    if not query or not isinstance(product, dict):
+        return True
+
+    requested_intent, allowed_categories = (
+        detect_requested_category_intent(query)
+    )
+
+    if not requested_intent:
+        return True
+
+    main_category = product.get("main_category")
+
+    # Kategori metadata'sı yoksa diğer eşleştirme katmanları çalışır.
+    if not main_category:
+        return True
+
+    return any(
+        category_name_matches(
+            main_category,
+            allowed_category,
+        )
+        for allowed_category in allowed_categories
+    )
+
+
+# ============================================================
+# DEFAULT COMPARISON QUANTITIES V1
+#
+# Kullanıcı miktar yazmadığında farklı büyüklükteki paketlerin
+# yalnız etiket fiyatına göre karşılaştırılmasını engeller.
+# ============================================================
+
+def apply_default_comparison_quantity(
+    query: str,
+) -> str:
+    if not query:
+        return query
+
+    requested_size, _ = extract_size_value(query)
+    requested_count = extract_count_value(query)
+
+    # Kullanıcı miktarı kendisi belirlediyse aynen koru.
+    if (
+        requested_size is not None
+        or requested_count is not None
+    ):
+        return query
+
+    requested_intent, allowed_categories = (
+        detect_requested_category_intent(query)
+    )
+
+    normalized_intent = normalize_text(
+        requested_intent or ""
+    )
+
+    normalized_categories = {
+        normalize_text(category)
+        for category in (allowed_categories or set())
+    }
+
+    # Ürün türüne özel ortak karşılaştırma miktarları.
+    intent_defaults = {
+        "sucuk": ("500 g", query),
+        "kiyma": ("500 g", query),
+        "sampuan": ("500 ml", query),
+        "yumurta": ("10 adet", query),
+        "maden suyu": ("1 L", query),
+
+        # Belirsiz 'deterjan' isteğinde bulaşık deterjanı ile
+        # sıvı/toz çamaşır deterjanını aynı havuza koyma.
+        # Ortak ürün: 3 kg toz çamaşır deterjanı.
+        "deterjan": ("3 kg", f"toz {query}"),
+    }
+
+    default_data = intent_defaults.get(normalized_intent)
+
+    if default_data:
+        quantity_text, comparison_query = default_data
+        return f"{quantity_text} {comparison_query}"
+
+    one_kg_categories = {
+        "meyve",
+        "sebze",
+        "yogurt",
+        "bakliyat",
+        "un ve irmik",
+    }
+
+    five_hundred_gram_categories = {
+        "manti makarna ve eriste",
+    }
+
+    one_litre_categories = {
+        "sut",
+        "meyve suyu",
+    }
+
+    if normalized_categories & one_kg_categories:
+        return f"1 kg {query}"
+
+    if normalized_categories & five_hundred_gram_categories:
+        return f"500 g {query}"
+
+    if normalized_categories & one_litre_categories:
+        return f"1 L {query}"
+
+    if "su" in normalized_categories:
+        return f"1.5 L {query}"
+
+    return query
+
+
 def build_options(
     products: List[Dict],
     market_name: str,
     original_item: str,
 ) -> Tuple[List[Dict], List[Dict]]:
+    requested_item = original_item
+
+    explicit_requested_size, _ = extract_size_value(
+        requested_item
+    )
+    explicit_requested_count = extract_count_value(
+        requested_item
+    )
+    has_explicit_quantity = (
+        explicit_requested_size is not None
+        or explicit_requested_count is not None
+    )
+
+    original_item = apply_default_comparison_quantity(
+        original_item
+    )
+
+    if original_item != requested_item:
+        print(
+            f"⚖️ VARSAYILAN KARŞILAŞTIRMA: "
+            f"{requested_item} -> {original_item}"
+        )
+
     strict_options: List[Dict] = []
     alternative_options: List[Dict] = []
 
@@ -779,15 +1680,31 @@ def build_options(
         if not product_name:
             continue
 
+        # Market Fiyatı kategori metadata'sı varsa generic ana ürünün
+        # gerçekten doğru ürün kategorisinde olduğunu doğrula.
+        if not product_category_match(
+            original_item,
+            product,
+        ):
+            continue
+
         unit_price = get_product_price(product)
 
         if unit_price is None:
             continue
 
-        purchase_multiplier = get_purchase_multiplier(
-            original_item,
-            product_name,
-        )
+        # Kullanıcı miktarı açıkça yazdıysa gereken tam paket
+        # sayısını hesapla.
+        #
+        # Miktar yazmadıysa varsayılan değer yalnız adil birim
+        # fiyat karşılaştırması içindir; sepete tek paket girer.
+        if has_explicit_quantity:
+            purchase_multiplier = get_purchase_multiplier(
+                original_item,
+                product_name,
+            )
+        else:
+            purchase_multiplier = 1.0
 
         strict_match = is_strict_match(
             original_item,
@@ -808,9 +1725,13 @@ def build_options(
         # Boyutlu bir istek varsa ve satın alma miktarı
         # hesaplanamıyorsa ürünü sepete alma.
         requested_size, _ = extract_size_value(original_item)
+        requested_count = extract_count_value(original_item)
 
         if (
-            requested_size is not None
+            (
+                requested_size is not None
+                or requested_count is not None
+            )
             and purchase_multiplier is None
         ):
             continue
@@ -819,6 +1740,43 @@ def build_options(
             purchase_multiplier = 1.0
 
         total_price = unit_price * purchase_multiplier
+
+        product_package_value, product_package_unit = (
+            extract_product_package_size(product_name)
+        )
+        product_package_count = extract_count_value(
+            product_name
+        )
+
+        # Miktarsız sorgularda sıralama kilogram/litre/adet
+        # fiyatına göre yapılır. Sepetteki price ise tek paketin
+        # gerçek kasa fiyatı olarak kalır.
+        comparison_unit_price = unit_price
+        comparison_unit = None
+
+        if (
+            not has_explicit_quantity
+            and requested_size is not None
+            and product_package_value is not None
+            and product_package_value > 0
+            and product_package_unit
+            == extract_size_value(original_item)[1]
+        ):
+            comparison_unit_price = (
+                unit_price / product_package_value
+            )
+            comparison_unit = product_package_unit
+
+        elif (
+            not has_explicit_quantity
+            and requested_count is not None
+            and product_package_count is not None
+            and product_package_count > 0
+        ):
+            comparison_unit_price = (
+                unit_price / product_package_count
+            )
+            comparison_unit = "ADET"
 
         match_info = get_match_info(
             original_item,
@@ -857,6 +1815,45 @@ def build_options(
             # 0.5 kg kıyma -> 0.5
             "purchase_quantity": purchase_multiplier,
 
+            # Satın alınan paketlerin toplam miktarı.
+            "purchased_size": (
+                round(
+                    float(
+                        extract_product_package_size(
+                            product_name
+                        )[0]
+                    ) * float(purchase_multiplier),
+                    4,
+                )
+                if (
+                    requested_size is not None
+                    and extract_product_package_size(
+                        product_name
+                    )[0] is not None
+                )
+                else None
+            ),
+            "purchased_unit": (
+                extract_product_package_size(
+                    product_name
+                )[1]
+                if requested_size is not None
+                else None
+            ),
+            "purchased_count": (
+                int(
+                    extract_count_value(product_name)
+                    * purchase_multiplier
+                )
+                if (
+                    requested_count is not None
+                    and extract_count_value(
+                        product_name
+                    ) is not None
+                )
+                else None
+            ),
+
             "amount": product.get("amount"),
             "quantity": product.get("quantity"),
             "unit": product.get("unit"),
@@ -868,8 +1865,82 @@ def build_options(
                 or product.get("image_url")
             ),
             "brand": product.get("brand"),
+            "main_category": product.get("main_category"),
+            "menu_category": product.get("menu_category"),
+            "categories": product.get("categories") or [],
+
+            # ====================================================
+            # MARKET FIYATI / ŞUBE METADATA
+            # ====================================================
+            # Market Fiyatı ürünleri şube bazlıdır.
+            # Bu bilgiler ileride aynı market zincirinin farklı
+            # şubelerini yanlışlıkla tek sepette birleştirmememiz
+            # için optimizer'a kadar korunur.
+            "depot_id": (
+                product.get("depot_id")
+                or product.get("depotId")
+            ),
+            "depot_name": (
+                product.get("depot_name")
+                or product.get("depotName")
+            ),
+            "latitude": product.get("latitude"),
+            "longitude": product.get("longitude"),
+            "index_time": (
+                product.get("index_time")
+                or product.get("indexTime")
+            ),
+            "discount": product.get("discount"),
+            "discountless_price": (
+                product.get("discountless_price")
+                or product.get("discountlessPrice")
+            ),
+            "promotion_text": (
+                product.get("promotion_text")
+                or product.get("promotionText")
+            ),
+
             "match_label": match_info["label"],
             "match_level": match_info["level"],
+
+            # Kullanıcı doğrudan o ambalaj boyutunu istediyse
+            # tek paket birebir eşleşmeyi kombinasyonların önüne al.
+            #
+            # Örnek:
+            # 5 L su:
+            #   5 L x 1      -> exact package
+            #   500 ML x 10 -> fallback
+            #
+            # 2 L süt:
+            #   2 L x 1 -> exact package
+            #   1 L x 2 -> fallback
+            "_exact_package": (
+                1
+                if (
+                    has_explicit_quantity
+                    and requested_size is not None
+                    and extract_product_package_size(product_name)[0] is not None
+                    and extract_product_package_size(product_name)[1]
+                    == extract_size_value(original_item)[1]
+                    and abs(
+                        float(extract_product_package_size(product_name)[0])
+                        - float(requested_size)
+                    ) < 0.000001
+                )
+                else 0
+            ),
+
+            # Miktarsız aramalarda seçeneklerin adil
+            # kilogram/litre/adet fiyatı.
+            "_comparison_unit_price": round(
+                float(comparison_unit_price),
+                6,
+            ),
+            "_comparison_unit": comparison_unit,
+            "_default_comparison": (
+                not has_explicit_quantity
+            ),
+
             "_internal_score": internal_score,
         }
 
@@ -878,22 +1949,45 @@ def build_options(
         else:
             alternative_options.append(item_obj)
 
-    strict_options.sort(
-        key=lambda item: (
-            -item["_internal_score"],
-            item["price"],
+    def option_sort_key(item):
+        # Kullanıcı miktar yazmadı:
+        # önce kg/litre/adet fiyatı, sonra paket fiyatı.
+        if item.get("_default_comparison"):
+            return (
+                0,
+                float(
+                    item.get(
+                        "_comparison_unit_price",
+                        item.get("price", 0),
+                    )
+                ),
+                float(item.get("price", 0)),
+                -int(item.get("_internal_score", 0)),
+            )
+
+        # Kullanıcı açık miktar yazdı:
+        # birebir paket, ardından gerçek ödeme toplamı.
+        return (
+            -int(bool(item.get("_exact_package", 0))),
+            float(item.get("price", 0)),
+            0.0,
+            -int(item.get("_internal_score", 0)),
         )
+
+    strict_options.sort(
+        key=option_sort_key
     )
 
     alternative_options.sort(
-        key=lambda item: (
-            -item["_internal_score"],
-            item["price"],
-        )
+        key=option_sort_key
     )
 
     for item in strict_options + alternative_options:
         item.pop("_internal_score", None)
+
+        # _exact_package şube ve optimizer seçimlerine kadar
+        # korunur. Böylece açıkça istenen tek paket boyutu,
+        # daha ucuz fakat çok paketli kombinasyonun önünde kalır.
 
     print(
         f"📊 {market_name} / {original_item} -> "
@@ -970,10 +2064,205 @@ def extract_market_products(result: Any) -> List[Dict]:
     return []
 
 
-def get_cheapest_option(options: List[Dict]) -> Optional[Dict]:
-    if not options:
+def get_cheapest_option(
+    options: List[Dict],
+) -> Optional[Dict]:
+    """
+    Seçeneklerin geliş sırasına güvenmeden doğru ürünü seçer.
+
+    Miktarsız sorgu:
+      kg/litre/adet fiyatı -> paket fiyatı
+
+    Açık miktarlı sorgu:
+      birebir paket -> gerçek ödeme toplamı
+    """
+    valid_options = [
+        option
+        for option in options
+        if (
+            isinstance(option, dict)
+            and safe_float(option.get("price")) is not None
+            and float(option.get("price")) > 0
+        )
+    ]
+
+    if not valid_options:
         return None
-    return min(options, key=lambda item: item["price"])
+
+    def selection_key(option):
+        if option.get("_default_comparison"):
+            return (
+                0,
+                float(
+                    option.get(
+                        "_comparison_unit_price",
+                        option.get("price", 0),
+                    )
+                ),
+                float(option.get("price", 0)),
+            )
+
+        return (
+            -int(
+                bool(
+                    option.get(
+                        "_exact_package",
+                        0,
+                    )
+                )
+            ),
+            float(option.get("price", 0)),
+            0.0,
+        )
+
+    return min(
+        valid_options,
+        key=selection_key,
+    )
+
+
+# ============================================================
+# MARKET FIYATI ŞUBE SEPET MOTORU V1
+# ============================================================
+
+def build_branch_baskets(
+    market_name: str,
+    requested_items: List[str],
+    market_data: Dict[str, Dict[str, Dict[str, List[Dict]]]],
+) -> List[Dict]:
+    """
+    Aynı market zincirinin farklı Market Fiyatı şubelerini
+    birbirine karıştırmadan gerçek şube sepetleri üretir.
+
+    Bu fonksiyon mevcut optimizer'ı henüz değiştirmez.
+    Önce test / doğrulama amacıyla kullanılır.
+    """
+
+    depot_ids = set()
+
+    # --------------------------------------------------------
+    # 1) Bu market için görülen gerçek Market Fiyatı şubeleri
+    # --------------------------------------------------------
+    for original_item in requested_items:
+        item_data = (
+            market_data
+            .get(market_name, {})
+            .get(original_item, {})
+        )
+
+        for option in item_data.get("options", []):
+            if option.get("source") != "marketfiyati":
+                continue
+
+            depot_id = option.get("depot_id")
+
+            if depot_id:
+                depot_ids.add(str(depot_id))
+
+    branch_baskets: List[Dict] = []
+
+    # --------------------------------------------------------
+    # 2) Her gerçek şubeyi ayrı bir sepet olarak hesapla
+    # --------------------------------------------------------
+    for depot_id in sorted(depot_ids):
+        selected_items: List[Dict] = []
+        missing_items: List[str] = []
+        total = 0.0
+
+        depot_name = None
+        latitude = None
+        longitude = None
+
+        for original_item in requested_items:
+            item_data = (
+                market_data
+                .get(market_name, {})
+                .get(original_item, {})
+            )
+
+            strict_options = item_data.get(
+                "options",
+                [],
+            )
+
+            # Bu şubeye ait Market Fiyatı ürünleri.
+            branch_options = [
+                option
+                for option in strict_options
+                if (
+                    option.get("source") == "marketfiyati"
+                    and str(option.get("depot_id") or "")
+                    == depot_id
+                )
+            ]
+
+            cheapest = get_cheapest_option(
+                branch_options
+            )
+
+            if cheapest is None:
+                missing_items.append(
+                    original_item
+                )
+                continue
+
+            selected = dict(cheapest)
+
+            selected["item"] = original_item
+            selected["item_name"] = original_item
+            selected["original_item"] = original_item
+            selected["requested_item"] = original_item
+
+            selected_items.append(selected)
+
+            total += float(
+                selected["price"]
+            )
+
+            if depot_name is None:
+                depot_name = selected.get(
+                    "depot_name"
+                )
+
+            if latitude is None:
+                latitude = selected.get(
+                    "latitude"
+                )
+
+            if longitude is None:
+                longitude = selected.get(
+                    "longitude"
+                )
+
+        branch_baskets.append({
+            "market": market_name,
+            "depot_id": depot_id,
+            "depot_name": depot_name,
+            "latitude": latitude,
+            "longitude": longitude,
+            "items": selected_items,
+            "cheapest_items": selected_items,
+            "total": round(total, 2),
+            "missing_items": missing_items,
+            "complete": (
+                len(missing_items) == 0
+            ),
+        })
+
+    branch_baskets.sort(
+        key=lambda basket: (
+            not basket.get("complete"),
+            len(
+                basket.get(
+                    "missing_items",
+                    [],
+                )
+            ),
+            basket.get("total", 0),
+        )
+    )
+
+    return branch_baskets
 
 
 @app.get("/")
@@ -981,15 +2270,16 @@ def root():
     return {
         "status": "ok",
         "app": "netSepet",
-        "markets": list(MARKETS.keys()),
+        "markets": list(MARKETS.keys()) + MARKET_FIYATI_MARKETS,
     }
 
 
 @app.get("/health")
+@app.get("/api/health")
 def health():
     return {
         "status": "healthy",
-        "markets": list(MARKETS.keys()),
+        "markets": list(MARKETS.keys()) + MARKET_FIYATI_MARKETS,
     }
 
 
@@ -1232,19 +2522,115 @@ def product_suggestions(q: str = ""):
     grouped = {}
 
     # ========================================================
-    # TÜM MARKETLERİ ARA
+    # AUTOCOMPLETE ARAMA TERİMİ
+    #
+    # Kullanıcı markanın başlangıcını yazdıysa:
+    #   fam  -> Familia
+    #   bey  -> Beypazarı
+    #   sel  -> Selpak
+    #
+    # Marka hardcode edilmez; KNOWN_BRANDS kullanılır.
     # ========================================================
-    for market_name, search_function in MARKETS.items():
-        try:
-            response = search_function(query)
+    normalized_query = normalize_text(query)
+    search_query = query
 
-            products = get_results_from_market_response(
-                response
+    try:
+        matching_brands = []
+
+        for brand in KNOWN_BRANDS:
+            normalized_brand = normalize_text(str(brand))
+
+            if (
+                normalized_query
+                and len(normalized_query) >= 2
+                and normalized_brand.startswith(normalized_query)
+            ):
+                matching_brands.append(str(brand))
+
+        if matching_brands:
+            matching_brands.sort(
+                key=lambda brand: (
+                    len(normalize_text(brand)),
+                    normalize_text(brand),
+                )
             )
 
-            # Her marketten ilk 20 yeterli.
-            # Autocomplete için 100 ürün çekmeye gerek yok.
-            for product in products[:20]:
+            search_query = matching_brands[0]
+
+    except NameError:
+        pass
+
+    # ========================================================
+    # MARKET FIYATI TEK KAYNAK AUTOCOMPLETE
+    #
+    # Tek arama çağrısından gelen ürünler marketlerine ayrılır.
+    # Migros / ŞOK / A101 canlı servisleri çağrılmaz.
+    # ========================================================
+    try:
+        suggestion_products = search_market_fiyati(
+            search_query,
+            size=100,
+        )
+        suggestion_error = None
+    except Exception as exc:
+        suggestion_products = []
+        suggestion_error = exc
+
+    grouped_market_products = {
+        market_name: []
+        for market_name in MARKET_FIYATI_MARKETS
+    }
+
+    for product in suggestion_products:
+        if not isinstance(product, dict):
+            continue
+
+        raw_market = str(
+            product.get("market")
+            or product.get("market_name")
+            or ""
+        ).strip().lower()
+
+        market_name = MARKET_FIYATI_MARKET_MAP.get(
+            raw_market
+        )
+
+        if not market_name:
+            continue
+
+        grouped_market_products[market_name].append(
+            product
+        )
+
+    market_results = [
+        (
+            market_name,
+            grouped_market_products.get(market_name, []),
+            suggestion_error,
+        )
+        for market_name in MARKET_FIYATI_MARKETS
+    ]
+
+    for (
+        market_name,
+        products,
+        market_error,
+    ) in market_results:
+
+        if market_error is not None:
+            print(
+                f"⚠️ ÖNERİ HATASI | "
+                f"{market_name} | {search_query} | "
+                f"{market_error}"
+            )
+            continue
+
+        try:
+            # Marka/prefix autocomplete:
+            # market servisinin döndürdüğü bütün sonuçları işle.
+            # Böylece "fam" -> Familia'nın bulunan tüm ürünleri
+            # öneri listesine girebilir.
+            for product in products:
                 product_name = (
                     get_product_name_from_result(
                         product
@@ -1310,20 +2696,44 @@ def product_suggestions(q: str = ""):
                     market_name
                 )
 
-                if (
-                    len(
-                        grouped[key]["examples"]
+                # ====================================================
+                # AUTOCOMPLETE GERÇEK ÜRÜN + GÖRSEL V1
+                # ====================================================
+                # Eskiden examples yalnızca ürün adı string'i tutuyordu.
+                # Artık frontend gerçek ürün görselini ve marketini de
+                # gösterebilsin diye küçük bir ürün objesi saklıyoruz.
+
+                product_image = (
+                    product.get("image")
+                    or product.get("image_url")
+                    or product.get("imageUrl")
+                )
+
+                example_exists = any(
+                    (
+                        isinstance(example, dict)
+                        and normalize_text(
+                            example.get("name", "")
+                        )
+                        == normalize_text(product_name)
+                        and example.get("market")
+                        == market_name
                     )
-                    < 3
-                ):
-                    grouped[key]["examples"].append(
-                        product_name
-                    )
+                    for example
+                    in grouped[key]["examples"]
+                )
+
+                if not example_exists:
+                    grouped[key]["examples"].append({
+                        "name": product_name,
+                        "image": product_image,
+                        "market": market_name,
+                    })
 
         except Exception as exc:
             print(
-                f"⚠️ ÖNERİ HATASI | "
-                f"{market_name} | {query} | {exc}"
+                f"⚠️ ÖNERİ İŞLEME HATASI | "
+                f"{market_name} | {search_query} | {exc}"
             )
 
     # ========================================================
@@ -1366,7 +2776,9 @@ def product_suggestions(q: str = ""):
         )
     )
 
-    suggestions = suggestions[:8]
+    # Marka/prefix aramasında sonuçları 8 ürünle kesme.
+    # Frontend gerçek ürün örneklerini ayrıca tekilleştirir.
+    suggestions = suggestions[:50]
 
     for item in suggestions:
         item.pop("_starts", None)
@@ -1382,6 +2794,45 @@ def product_suggestions(q: str = ""):
 def optimize_basket(request: BasketRequest):
     user_input = (request.user_input or "").strip()
 
+    request_latitude = request.latitude
+    request_longitude = request.longitude
+    request_distance = max(1, int(request.distance or 1))
+
+    requested_markets = request.selected_markets
+    manual_selections = request.manual_selections or []
+
+    nearby_depot_ids = None
+    location_filter_active = False
+
+    if (
+        request_latitude is not None
+        and request_longitude is not None
+    ):
+        print(
+            f"\\n📍 KONUM ALINDI: "
+            f"{request_latitude}, {request_longitude} "
+            f"| mesafe={request_distance}"
+        )
+
+        nearby_depot_ids = get_nearby_depots(
+            latitude=request_latitude,
+            longitude=request_longitude,
+            distance=request_distance,
+        )
+
+        if nearby_depot_ids:
+            location_filter_active = True
+
+            print(
+                f"🏪 YAKIN DEPOT SAYISI: "
+                f"{len(nearby_depot_ids)}"
+            )
+        else:
+            print(
+                "⚠️ Konum için depot bulunamadı. "
+                "Market Fiyatı konum filtresi uygulanmayacak."
+            )
+
     if not user_input:
         return {
             "status": "error",
@@ -1389,7 +2840,7 @@ def optimize_basket(request: BasketRequest):
             "analysis": {
                 "requested_items": [],
                 "single_market_options": {},
-                "markets": list(MARKETS.keys()),
+                "markets": all_market_names,
             },
         }
 
@@ -1403,15 +2854,164 @@ def optimize_basket(request: BasketRequest):
     print("📋 AYRILAN ÜRÜNLER:", items)
     print("🔢 ÜRÜN SAYISI:", len(items))
 
+    available_market_names = list(
+        dict.fromkeys(
+            list(MARKETS.keys()) +
+            MARKET_FIYATI_MARKETS
+        )
+    )
+
+    # Kullanıcı frontend'de market seçtiyse optimizer yalnızca
+    # bu marketleri kullanabilir.
+    #
+    # Örn:
+    # selected_markets = ["Migros", "ŞOK", "A101"]
+    # -> BİM single/two/mixed planların hiçbirine giremez.
+    if requested_markets is None:
+        all_market_names = available_market_names
+    else:
+        requested_market_set = {
+            str(name).strip()
+            for name in requested_markets
+            if str(name).strip()
+        }
+
+        all_market_names = [
+            market_name
+            for market_name in available_market_names
+            if market_name in requested_market_set
+        ]
+
+    # ========================================================
+    # ONLINE MARKET GUARD V1
+    # Online modda online sipariş desteği olmayan marketler.
+    # optimizer'a hiçbir şekilde giremez.
+    # ========================================================
+    if request.shopping_mode == "online":
+        all_market_names = [
+            market_name
+            for market_name in all_market_names
+            if market_name in ONLINE_MARKETS
+        ]
+
+    print(
+        "🏪 OPTİMİZASYONA DAHİL MARKETLER:",
+        all_market_names,
+    )
+
+    if not all_market_names:
+        return {
+            "status": "error",
+            "message": "Karşılaştırmak için en az bir market seçmelisin.",
+            "analysis": {
+                "requested_items": items,
+                "single_market_options": {},
+                "markets": [],
+            },
+        }
+
     market_data: Dict[str, Dict[str, Dict[str, List[Dict]]]] = {
-        market_name: {} for market_name in MARKETS
+        market_name: {} for market_name in all_market_names
     }
 
     for original_item in items:
         search_query = build_market_search_query(original_item)
         print(f"\n🔎 ORİJİNAL ARAMA: {original_item} -> MARKET SORGUSU: {search_query}")
 
+        # ----------------------------------------------------
+        # MARKET FIYATI
+        # Tek API çağrısı -> seçili marketlere dağıt
+        # ----------------------------------------------------
+        selected_mf_markets = [
+            market_name
+            for market_name in MARKET_FIYATI_MARKETS
+            if market_name in all_market_names
+        ]
+
+        try:
+            print(f"🇹🇷 Market Fiyatı aranıyor: {search_query}")
+
+            mf_search_kwargs = {
+                "size": 100,
+            }
+
+            if location_filter_active:
+                mf_search_kwargs.update(
+                    {
+                        "latitude": request_latitude,
+                        "longitude": request_longitude,
+                        "distance": request_distance,
+                        "depots": nearby_depot_ids,
+                    }
+                )
+
+            mf_products = search_market_fiyati(
+                search_query,
+                **mf_search_kwargs,
+            )
+
+            mf_grouped = {
+                market_name: []
+                for market_name in selected_mf_markets
+            }
+
+            for mf_product in mf_products:
+                if not isinstance(mf_product, dict):
+                    continue
+
+                raw_market = str(
+                    mf_product.get("market")
+                    or mf_product.get("market_name")
+                    or ""
+                ).strip().lower()
+
+                normalized_market = MARKET_FIYATI_MARKET_MAP.get(
+                    raw_market
+                )
+
+                if not normalized_market:
+                    continue
+
+                if normalized_market not in all_market_names:
+                    continue
+
+                mf_grouped[normalized_market].append(
+                    mf_product
+                )
+
+            for mf_market_name in selected_mf_markets:
+                mf_market_products = mf_grouped.get(
+                    mf_market_name,
+                    [],
+                )
+
+                strict_options, alternative_options = build_options(
+                    mf_market_products,
+                    mf_market_name,
+                    original_item,
+                )
+
+                market_data[mf_market_name][original_item] = {
+                    "options": strict_options,
+                    "alternatives": alternative_options,
+                }
+
+        except Exception as error:
+            print(
+                f"❌ MARKET FIYATI ARAMA HATASI "
+                f"({original_item}): {error}"
+            )
+
+            for mf_market_name in selected_mf_markets:
+                market_data[mf_market_name][original_item] = {
+                    "options": [],
+                    "alternatives": [],
+                }
+
         for market_name, search_function in MARKETS.items():
+            if market_name not in all_market_names:
+                continue
+
             try:
                 print(f"🏪 {market_name} aranıyor...")
                 result = search_function(search_query)
@@ -1421,15 +3021,771 @@ def optimize_basket(request: BasketRequest):
                     market_name,
                     original_item,
                 )
+                # ====================================================
+                # PROVIDER MERGE V1
+                #
+                # Migros / ŞOK / A101:
+                #   Market Fiyatı + mevcut canlı servis birlikte.
+                #
+                # Diğer marketler:
+                #   mevcut servis.
+                #
+                # Aynı ürün aynı fiyatla iki kaynaktan gelirse
+                # duplicate olarak yalnızca bir kez tutulur.
+                # ====================================================
+
+                existing_data = market_data.get(
+                    market_name,
+                    {}
+                ).get(
+                    original_item,
+                    {
+                        "options": [],
+                        "alternatives": [],
+                    },
+                )
+
+                existing_strict = existing_data.get(
+                    "options",
+                    [],
+                )
+
+                existing_alternatives = existing_data.get(
+                    "alternatives",
+                    [],
+                )
+
+                def merge_provider_options(*option_groups):
+                    merged = []
+                    seen = set()
+
+                    for group in option_groups:
+                        for option in group or []:
+                            if not isinstance(option, dict):
+                                continue
+
+                            product_name = normalize_text(
+                                option.get("product_name")
+                                or option.get("name")
+                                or ""
+                            )
+
+                            try:
+                                option_price = round(
+                                    float(option.get("price")),
+                                    2,
+                                )
+                            except (TypeError, ValueError):
+                                continue
+
+                            # Aynı market + aynı ürün adı + aynı efektif
+                            # fiyat = aynı teklif kabul edilir.
+                            key = (
+                                market_name,
+                                product_name,
+                                option_price,
+                            )
+
+                            if key in seen:
+                                continue
+
+                            seen.add(key)
+                            merged.append(option)
+
+                    # Mevcut seçim mantığı fiyat üzerinden çalışıyor.
+                    # Burada da en ucuz adayları öne getiriyoruz.
+                    merged.sort(
+                        key=lambda item: float(
+                            item.get("price") or 0
+                        )
+                    )
+
+                    return merged
+
                 market_data[market_name][original_item] = {
-                    "options": strict_options,
-                    "alternatives": alternative_options,
+                    "options": merge_provider_options(
+                        existing_strict,
+                        strict_options,
+                    ),
+                    "alternatives": merge_provider_options(
+                        existing_alternatives,
+                        alternative_options,
+                    ),
                 }
+
+                print(
+                    f"🔗 PROVIDER MERGE | "
+                    f"{market_name} | "
+                    f"{original_item} | "
+                    f"STRICT: "
+                    f"{len(market_data[market_name][original_item]['options'])}"
+                )
+
             except Exception as error:
-                print(f"❌ {market_name} ARAMA HATASI: {error}")
-                market_data[market_name][original_item] = {
-                    "options": [],
-                    "alternatives": [],
+                print(
+                    f"❌ {market_name} ARAMA HATASI: {error}"
+                )
+
+                # ÖNEMLİ:
+                # Eski servis çökerse Market Fiyatı'ndan daha önce
+                # gelen sonuçları SİLME.
+                if (
+                    original_item
+                    not in market_data.get(market_name, {})
+                ):
+                    market_data[market_name][original_item] = {
+                        "options": [],
+                        "alternatives": [],
+                    }
+
+    # ========================================================
+    # MANUAL BASKET SELECTIONS V1
+    #
+    # Kullanıcının +/- ile değiştirdiği adet bütün marketlere
+    # uygulanır. Böylece optimizer marketleri yeni miktar
+    # üzerinden yeniden karşılaştırır.
+    #
+    # Kullanıcının belirli markette seçtiği ürün ise yalnızca
+    # o markette pinlenir.
+    # ========================================================
+
+    if manual_selections:
+        print("\\n✋ MANUEL SEPET SEÇİMLERİ:", manual_selections)
+
+        def _manual_text(value):
+            return normalize_text(str(value or "").strip())
+
+        # ----------------------------------------------------
+        # A) Her requested item için sepet adedini belirle.
+        # ----------------------------------------------------
+        manual_quantity_by_item = {}
+
+        for manual in manual_selections:
+            if not isinstance(manual, dict):
+                continue
+
+            requested_item = str(
+                manual.get("requested_item")
+                or manual.get("item")
+                or ""
+            ).strip()
+
+            if not requested_item:
+                continue
+
+            try:
+                quantity = max(
+                    1,
+                    int(float(manual.get("quantity") or 1))
+                )
+            except (TypeError, ValueError):
+                quantity = 1
+
+            key = _manual_text(requested_item)
+
+            manual_quantity_by_item[key] = max(
+                quantity,
+                manual_quantity_by_item.get(key, 1),
+            )
+
+        # ----------------------------------------------------
+        # B) Adedi TÜM market seçeneklerine uygula.
+        #
+        # option["price"] zaten istenen paket miktarını
+        # tamamlamak için gereken efektif fiyat.
+        # Buradaki quantity bunun üstündeki sepet adedidir.
+        # ----------------------------------------------------
+        for market_name in all_market_names:
+            for original_item in items:
+                quantity = manual_quantity_by_item.get(
+                    _manual_text(original_item),
+                    1,
+                )
+
+                if quantity <= 1:
+                    continue
+
+                item_data = (
+                    market_data
+                    .get(market_name, {})
+                    .get(original_item, {})
+                )
+
+                for group_name in ("options", "alternatives"):
+                    for option in item_data.get(group_name, []):
+                        try:
+                            base_price = float(
+                                option.get("price") or 0
+                            )
+                        except (TypeError, ValueError):
+                            continue
+
+                        option["base_basket_price"] = base_price
+                        option["basket_quantity"] = quantity
+                        option["_basket_quantity"] = quantity
+                        option["price"] = round(
+                            base_price * quantity,
+                            2,
+                        )
+
+        # ----------------------------------------------------
+        # C) Kullanıcının değiştirdiği ürünü ilgili markette
+        # pinle.
+        #
+        # Öncelik:
+        # product_id/id + depot_id
+        # product_id/id
+        # ürün adı + depot_id
+        # ürün adı
+        # ----------------------------------------------------
+        for manual in manual_selections:
+            if not isinstance(manual, dict):
+                continue
+
+            requested_item = str(
+                manual.get("requested_item")
+                or manual.get("item")
+                or ""
+            ).strip()
+
+            market_name = str(
+                manual.get("market") or ""
+            ).strip()
+
+            # +/- yalnızca adedi değiştirir.
+            # Gerçek ürün/market sabitleme yalnızca kullanıcı
+            # "Değiştir" ile ürün seçtiğinde yapılır.
+            if not manual.get("pin_product"):
+                continue
+
+            if (
+                not requested_item
+                or not market_name
+                or market_name not in market_data
+            ):
+                continue
+
+            matching_original_item = next(
+                (
+                    original_item
+                    for original_item in items
+                    if _manual_text(original_item)
+                    == _manual_text(requested_item)
+                ),
+                None,
+            )
+
+            if not matching_original_item:
+                continue
+
+            item_data = (
+                market_data
+                .get(market_name, {})
+                .get(matching_original_item, {})
+            )
+
+            options = item_data.get("options", [])
+
+            manual_product_id = manual.get(
+                "product_id",
+                manual.get("id"),
+            )
+
+            manual_depot_id = manual.get("depot_id")
+
+            manual_product_name = _manual_text(
+                manual.get("product_name")
+                or manual.get("name")
+            )
+
+            def option_product_id(option):
+                return option.get(
+                    "product_id",
+                    option.get("id"),
+                )
+
+            def same_id(option):
+                option_id = option_product_id(option)
+
+                return (
+                    manual_product_id is not None
+                    and option_id is not None
+                    and str(option_id)
+                    == str(manual_product_id)
+                )
+
+            def same_depot(option):
+                if manual_depot_id is None:
+                    return True
+
+                return (
+                    str(option.get("depot_id") or "")
+                    == str(manual_depot_id)
+                )
+
+            def same_name(option):
+                if not manual_product_name:
+                    return False
+
+                option_name = _manual_text(
+                    option.get("product_name")
+                    or option.get("name")
+                )
+
+                return option_name == manual_product_name
+
+            pinned = [
+                option
+                for option in options
+                if same_id(option) and same_depot(option)
+            ]
+
+            if not pinned:
+                pinned = [
+                    option
+                    for option in options
+                    if same_id(option)
+                ]
+
+            if not pinned:
+                pinned = [
+                    option
+                    for option in options
+                    if same_name(option) and same_depot(option)
+                ]
+
+            if not pinned:
+                pinned = [
+                    option
+                    for option in options
+                    if same_name(option)
+                ]
+
+            if pinned:
+                # Birden fazla duplicate varsa en ucuz aynı
+                # gerçek seçimi tut.
+                pinned.sort(
+                    key=lambda option: float(
+                        option.get("price") or 0
+                    )
+                )
+
+                chosen = pinned[0]
+
+                # Şube bilgisi varsa kaybetme.
+                chosen_depot_id = chosen.get("depot_id")
+
+                if chosen_depot_id is not None:
+                    pinned = [
+                        option
+                        for option in pinned
+                        if str(option.get("depot_id") or "")
+                        == str(chosen_depot_id)
+                    ] or [chosen]
+
+                item_data["options"] = pinned
+
+                # Manuel ürün yalnızca seçildiği markette sabitlenir.
+                # Diğer marketlerin aynı requested item seçenekleri
+                # korunur; optimizer onları karşılaştırmaya devam eder.
+
+                print(
+                    "📌 MANUEL ÜRÜN PIN:",
+                    market_name,
+                    "|",
+                    matching_original_item,
+                    "->",
+                    chosen.get("product_name")
+                    or chosen.get("name"),
+                    "| adet=",
+                    chosen.get("_basket_quantity", 1),
+                    "| depot=",
+                    chosen.get("depot_id"),
+                )
+            else:
+                print(
+                    "⚠️ MANUEL ÜRÜN BULUNAMADI:",
+                    market_name,
+                    "|",
+                    matching_original_item,
+                    "|",
+                    manual_product_name,
+                )
+
+    # ========================================================
+    # BRANCH-SAFE SINGLE MARKET — SHADOW MODE V1
+    #
+    # Henüz mevcut single_market_options sonucunu değiştirmez.
+    # Sadece Market Fiyatı seçeneklerinden aynı gerçek depot_id
+    # içinde tamamlanabilen sepetleri hesaplar.
+    # ========================================================
+
+    branch_safe_single_shadow: Dict[str, Dict[str, Any]] = {}
+
+    for shadow_market_name in all_market_names:
+        depot_ids = set()
+
+        # Önce bu market için görülen gerçek Market Fiyatı
+        # şubelerini bul.
+        for shadow_original_item in items:
+            shadow_item_data = market_data.get(
+                shadow_market_name,
+                {},
+            ).get(
+                shadow_original_item,
+                {"options": []},
+            )
+
+            for option in shadow_item_data.get("options", []):
+                if option.get("source") != "marketfiyati":
+                    continue
+
+                depot_id = option.get("depot_id")
+
+                if depot_id:
+                    depot_ids.add(str(depot_id))
+
+        branch_candidates = []
+
+        # Her gerçek şubeyi ayrı bir tek-market sepeti olarak dene.
+        for depot_id in sorted(depot_ids):
+            selected_items = []
+            missing_items = []
+            total = 0.0
+
+            depot_name = None
+            depot_latitude = None
+            depot_longitude = None
+
+            for shadow_original_item in items:
+                shadow_item_data = market_data.get(
+                    shadow_market_name,
+                    {},
+                ).get(
+                    shadow_original_item,
+                    {"options": []},
+                )
+
+                strict_options = shadow_item_data.get(
+                    "options",
+                    [],
+                )
+
+                same_depot_options = [
+                    option
+                    for option in strict_options
+                    if (
+                        option.get("source") == "marketfiyati"
+                        and str(option.get("depot_id") or "")
+                        == depot_id
+                    )
+                ]
+
+                # ============================================
+                # EXACT PACKAGE FIRST
+                #
+                # Örnek:
+                # 5 L su isteniyorsa aynı şubede gerçek 5 L varsa
+                # 10 x 500 ML yerine 5 L paketi seç.
+                # Gerçek 5 L yoksa mevcut kombinasyon mantığına dön.
+                # ============================================
+
+                requested_value, requested_unit = extract_size_value(
+                    shadow_original_item
+                )
+
+                exact_package_options = []
+
+                if requested_value is not None:
+                    for option in same_depot_options:
+                        option_name = (
+                            option.get("product_name")
+                            or option.get("name")
+                            or ""
+                        )
+
+                        product_value, product_unit = extract_product_package_size(
+                            option_name
+                        )
+
+                        if (
+                            product_value is not None
+                            and product_unit == requested_unit
+                            and abs(
+                                float(product_value)
+                                - float(requested_value)
+                            ) <= 0.001
+                        ):
+                            exact_package_options.append(option)
+
+                if exact_package_options:
+                    cheapest = min(
+                        exact_package_options,
+                        key=lambda option: float(
+                            option.get("price", 0)
+                        ),
+                    )
+                else:
+                    cheapest = get_cheapest_option(
+                        same_depot_options
+                    )
+
+                if cheapest is None:
+                    missing_items.append(
+                        shadow_original_item
+                    )
+                    continue
+
+                selected = dict(cheapest)
+
+                selected["item"] = shadow_original_item
+                selected["item_name"] = shadow_original_item
+                selected["original_item"] = shadow_original_item
+                selected["requested_item"] = shadow_original_item
+
+                selected_items.append(selected)
+
+                total += float(selected["price"])
+
+                if depot_name is None:
+                    depot_name = selected.get(
+                        "depot_name"
+                    )
+
+                if depot_latitude is None:
+                    depot_latitude = selected.get(
+                        "latitude"
+                    )
+
+                if depot_longitude is None:
+                    depot_longitude = selected.get(
+                        "longitude"
+                    )
+
+            branch_candidates.append(
+                {
+                    "market": shadow_market_name,
+                    "depot_id": depot_id,
+                    "depot_name": depot_name,
+                    "latitude": depot_latitude,
+                    "longitude": depot_longitude,
+                    "cheapest_items": selected_items,
+                    "missing_items": missing_items,
+                    "total": round(total, 2),
+                    "complete": len(missing_items) == 0,
+                }
+            )
+
+        # ====================================================
+        # EXACT SIZE ŞUBE ÖNCELİĞİ
+        #
+        # Kullanıcı açıkça paket boyutu yazdıysa:
+        #   5 L su
+        #   2 L süt
+        #   1 KG peynir
+        #
+        # Önce bu boyutu birebir sağlayan şubeleri tercih et.
+        # Ancak hiçbir şubede birebir paket yoksa kombinasyonlu
+        # seçeneklere düşülebilir.
+        # ====================================================
+
+        def branch_exact_size_count(basket):
+            exact_count = 0
+
+            for selected_item in basket.get("cheapest_items", []):
+                requested_item = (
+                    selected_item.get("item")
+                    or selected_item.get("original_item")
+                    or selected_item.get("requested_item")
+                    or selected_item.get("item_name")
+                )
+
+                product_name = (
+                    selected_item.get("product_name")
+                    or selected_item.get("name")
+                    or ""
+                )
+
+                if not requested_item or not product_name:
+                    continue
+
+                requested_value, requested_unit = extract_size_value(
+                    requested_item
+                )
+
+                # Kullanıcı boyut belirtmediyse puanlamaya dahil etme.
+                if requested_value is None:
+                    continue
+
+                product_value, product_unit = extract_product_package_size(
+                    product_name
+                )
+
+                if (
+                    product_value is not None
+                    and product_unit == requested_unit
+                    and abs(
+                        float(product_value) - float(requested_value)
+                    ) <= 0.001
+                ):
+                    exact_count += 1
+
+            return exact_count
+
+        branch_candidates.sort(
+            key=lambda basket: (
+                0 if basket["complete"] else 1,
+                len(basket["missing_items"]),
+                -branch_exact_size_count(basket),
+                basket["total"],
+            )
+        )
+
+        complete_candidates = [
+            basket
+            for basket in branch_candidates
+            if basket["complete"]
+        ]
+
+        branch_safe_single_shadow[
+            shadow_market_name
+        ] = {
+            "best_complete_branch": (
+                complete_candidates[0]
+                if complete_candidates
+                else None
+            ),
+            "complete_branch_count": len(
+                complete_candidates
+            ),
+            "branch_count": len(
+                branch_candidates
+            ),
+            "branches": branch_candidates,
+        }
+
+    # ========================================================
+    # BRANCH-SAFE SINGLE MARKET OPTIONS V1
+    #
+    # Konum aktifse gerçek Market Fiyatı depot_id bazında
+    # tek fiziksel şubede tamamlanan sepetleri üretir.
+    #
+    # Eski single_market_options şimdilik korunur.
+    # ========================================================
+
+    branch_safe_single_market_options: Dict[str, Dict[str, Any]] = {}
+
+    if location_filter_active:
+        for branch_market_name in all_market_names:
+            shadow_info = branch_safe_single_shadow.get(
+                branch_market_name,
+                {},
+            )
+
+            best_branch = shadow_info.get(
+                "best_complete_branch"
+            )
+
+            if best_branch:
+                branch_safe_single_market_options[
+                    branch_market_name
+                ] = {
+                    "market": branch_market_name,
+                    "branch_verified": True,
+                    "complete": True,
+                    "depot_id": best_branch.get(
+                        "depot_id"
+                    ),
+                    "depot_name": best_branch.get(
+                        "depot_name"
+                    ),
+                    "latitude": best_branch.get(
+                        "latitude"
+                    ),
+                    "longitude": best_branch.get(
+                        "longitude"
+                    ),
+                    "cheapest_items": best_branch.get(
+                        "cheapest_items",
+                        [],
+                    ),
+                    "missing_items": [],
+                    "total": best_branch.get(
+                        "total",
+                        0.0,
+                    ),
+                }
+
+            else:
+                branches = shadow_info.get(
+                    "branches",
+                    [],
+                )
+
+                nearest_candidate = (
+                    branches[0]
+                    if branches
+                    else None
+                )
+
+                branch_safe_single_market_options[
+                    branch_market_name
+                ] = {
+                    "market": branch_market_name,
+                    "branch_verified": True,
+                    "complete": False,
+                    "depot_id": (
+                        nearest_candidate.get(
+                            "depot_id"
+                        )
+                        if nearest_candidate
+                        else None
+                    ),
+                    "depot_name": (
+                        nearest_candidate.get(
+                            "depot_name"
+                        )
+                        if nearest_candidate
+                        else None
+                    ),
+                    "latitude": (
+                        nearest_candidate.get(
+                            "latitude"
+                        )
+                        if nearest_candidate
+                        else None
+                    ),
+                    "longitude": (
+                        nearest_candidate.get(
+                            "longitude"
+                        )
+                        if nearest_candidate
+                        else None
+                    ),
+                    "cheapest_items": (
+                        nearest_candidate.get(
+                            "cheapest_items",
+                            [],
+                        )
+                        if nearest_candidate
+                        else []
+                    ),
+                    "missing_items": (
+                        nearest_candidate.get(
+                            "missing_items",
+                            list(items),
+                        )
+                        if nearest_candidate
+                        else list(items)
+                    ),
+                    "total": (
+                        nearest_candidate.get(
+                            "total",
+                            0.0,
+                        )
+                        if nearest_candidate
+                        else 0.0
+                    ),
                 }
 
     # ========================================================
@@ -1437,7 +3793,7 @@ def optimize_basket(request: BasketRequest):
     # ========================================================
     single_market_options: Dict[str, Dict[str, Any]] = {}
 
-    for market_name in MARKETS:
+    for market_name in all_market_names:
         basket_items: List[Dict] = []
         selected_items: List[Dict] = []
         missing_items: List[str] = []
@@ -1494,6 +3850,172 @@ def optimize_basket(request: BasketRequest):
         print(f"💰 Toplam: {round(total, 2)} TL")
 
     # ========================================================
+    # BRANCH-SAFE SINGLE MARKET — PRODUCTION SWITCH V2
+    #
+    # Konum varsa:
+    # - tek market = tek gerçek fiziksel depot
+    # - Market Fiyatı şubesi doğrulanmamış sonuç eksiksiz
+    #   tek-market olarak gösterilmez
+    #
+    # Konum yoksa:
+    # - eski davranış aynen korunur
+    #
+    # "items" alanı eski market_data yapısından korunur;
+    # böylece frontend ürün karşılaştırmasını kaybetmez.
+    # ========================================================
+
+    if location_filter_active:
+        legacy_single_market_options = single_market_options
+
+        branch_safe_single_output: Dict[
+            str,
+            Dict[str, Any],
+        ] = {}
+
+        for market_name in all_market_names:
+            legacy_basket = legacy_single_market_options.get(
+                market_name,
+                {},
+            )
+
+            branch_basket = (
+                branch_safe_single_market_options.get(
+                    market_name,
+                    {},
+                )
+            )
+
+            # ====================================================
+            # LIVE MARKET / DEPOT-SIZ FALLBACK V2
+            #
+            # Branch-safe shadow yalnızca gerçek depot_id taşıyan
+            # Market Fiyatı seçeneklerini doğrulayabilir.
+            #
+            # Migros gibi kendi canlı servisinden gelen sonuçlarda
+            # ürün gerçek ve complete olabilir fakat depot_id
+            # bulunmayabilir.
+            #
+            # Böyle bir market için hiç gerçek branch adayı
+            # üretilememişse normal complete sepeti koruyoruz.
+            #
+            # ÖNEMLİ:
+            # - Sahte depot üretmiyoruz.
+            # - branch_verified False kalıyor.
+            # - Gerçek branch adayı varsa fallback yapmıyoruz.
+            # ====================================================
+
+            shadow_info = branch_safe_single_shadow.get(
+                market_name,
+                {},
+            )
+
+            has_real_branch_candidates = bool(
+                shadow_info.get("branches")
+            )
+
+            # Gerçek şube sepeti TAMAMSA onu kullan.
+            #
+            # Ama branch-safe sepet eksik olduğu halde
+            # chain/live sonuç bütün ürünleri bulabiliyorsa,
+            # ürünü tamamen kaybetmeyelim.
+            #
+            # Bu fallback fiziksel şube doğrulaması değildir:
+            # depot_id/depot_name boş ve branch_verified=False kalır.
+            # Market Fiyatı tek kaynak modunda depot_id olmayan
+            # zincir sepeti gerçek tek-şube sepeti kabul edilmez.
+            # Yalnız aynı depot_id içinde tamamlanan branch_basket
+            # production tek-market sonucu olabilir.
+
+            branch_safe_single_output[market_name] = {
+                # Frontend ürün seçeneklerini görmeye devam etsin.
+                "items": legacy_basket.get(
+                    "items",
+                    [],
+                ),
+
+                # Sepete otomatik seçilen ürünler artık
+                # yalnızca aynı gerçek şubeden gelir.
+                "cheapest_items": branch_basket.get(
+                    "cheapest_items",
+                    [],
+                ),
+
+                "total": round(
+                    float(
+                        branch_basket.get(
+                            "total",
+                            0.0,
+                        )
+                        or 0.0
+                    ),
+                    2,
+                ),
+
+                "missing_items": branch_basket.get(
+                    "missing_items",
+                    list(items),
+                ),
+
+                "complete": bool(
+                    branch_basket.get(
+                        "complete",
+                        False,
+                    )
+                ),
+
+                # Gerçek şube bilgisi
+                "branch_verified": bool(
+                    branch_basket.get(
+                        "depot_id"
+                    )
+                ),
+
+                "depot_id": branch_basket.get(
+                    "depot_id"
+                ),
+
+                "depot_name": branch_basket.get(
+                    "depot_name"
+                ),
+
+                "latitude": branch_basket.get(
+                    "latitude"
+                ),
+
+                "longitude": branch_basket.get(
+                    "longitude"
+                ),
+
+                # Debug / karşılaştırma için eski zincir
+                # sonucunu kaybetmiyoruz.
+                "legacy_chain_total": legacy_basket.get(
+                    "total"
+                ),
+
+                "legacy_chain_complete": legacy_basket.get(
+                    "complete",
+                    False,
+                ),
+            }
+
+        single_market_options = branch_safe_single_output
+
+        print("\n📍 BRANCH-SAFE TEK MARKET AKTİF")
+
+        for (
+            branch_market_name,
+            branch_basket,
+        ) in single_market_options.items():
+
+            if branch_basket.get("complete"):
+                print(
+                    f"✅ {branch_market_name}: "
+                    f"{branch_basket.get('depot_name')} "
+                    f"| {branch_basket.get('depot_id')} "
+                    f"| {branch_basket.get('total')} TL"
+                )
+
+    # ========================================================
     # KARMA SEPET
     # ========================================================
     mixed_items: List[Dict] = []
@@ -1503,7 +4025,7 @@ def optimize_basket(request: BasketRequest):
     for original_item in items:
         all_strict_options: List[Dict] = []
 
-        for market_name in MARKETS:
+        for market_name in all_market_names:
             item_data = market_data.get(market_name, {}).get(original_item, {})
             all_strict_options.extend(item_data.get("options", []))
 
@@ -1529,13 +4051,558 @@ def optimize_basket(request: BasketRequest):
     }
 
     # ========================================================
+    # BRANCH-SAFE KARMA SEPET — PRODUCTION V1
+    #
+    # Konum aktifken:
+    # - yalnızca Market Fiyatı gerçek depot seçenekleri
+    # - her ürün için en ucuz strict seçenek
+    # - her farklı depot_id = bir gerçek fiziksel durak
+    #
+    # Konum yoksa legacy karma davranışı korunur.
+    # ========================================================
+
+    if location_filter_active:
+
+        branch_mixed_items: List[Dict] = []
+        branch_mixed_missing_items: List[str] = []
+        branch_mixed_total = 0.0
+
+        for original_item in items:
+
+            branch_strict_options: List[Dict] = []
+
+            for market_name in all_market_names:
+
+                item_data = market_data.get(
+                    market_name,
+                    {},
+                ).get(
+                    original_item,
+                    {},
+                )
+
+                for option in item_data.get(
+                    "options",
+                    [],
+                ):
+
+                    if (
+                        str(
+                            option.get(
+                                "source",
+                                "",
+                            )
+                        ).lower()
+                        != "marketfiyati"
+                    ):
+                        continue
+
+                    if not option.get("depot_id"):
+                        continue
+
+                    branch_strict_options.append(
+                        option
+                    )
+
+            cheapest = get_cheapest_option(
+                branch_strict_options
+            )
+
+            if cheapest is None:
+                branch_mixed_missing_items.append(
+                    original_item
+                )
+                continue
+
+            selected = dict(cheapest)
+
+            selected["item"] = original_item
+            selected["item_name"] = original_item
+            selected["original_item"] = original_item
+            selected["requested_item"] = original_item
+
+            branch_mixed_items.append(selected)
+
+            branch_mixed_total += float(
+                selected["price"]
+            )
+
+        # ----------------------------------------------------
+        # Kullanılan gerçek fiziksel şubeleri çıkar.
+        # Aynı depot'tan 3 ürün alınsa bile tek duraktır.
+        # ----------------------------------------------------
+        branch_mixed_store_map: Dict[
+            tuple,
+            Dict[str, Any],
+        ] = {}
+
+        for product in branch_mixed_items:
+
+            product_market = product.get(
+                "market"
+            )
+
+            product_depot_id = product.get(
+                "depot_id"
+            )
+
+            if (
+                not product_market
+                or not product_depot_id
+            ):
+                continue
+
+            store_key = (
+                str(product_market),
+                str(product_depot_id),
+            )
+
+            branch_mixed_store_map[store_key] = {
+                "market": product_market,
+                "depot_id": product_depot_id,
+                "depot_name": product.get(
+                    "depot_name"
+                ),
+                "latitude": product.get(
+                    "latitude"
+                ),
+                "longitude": product.get(
+                    "longitude"
+                ),
+            }
+
+        branch_mixed_used_stores = list(
+            branch_mixed_store_map.values()
+        )
+
+        branch_mixed_used_markets = sorted({
+            str(store.get("market"))
+            for store in branch_mixed_used_stores
+            if store.get("market")
+        })
+
+        mixed_market_option = {
+            "items": branch_mixed_items,
+            "cheapest_items": branch_mixed_items,
+            "total": round(
+                branch_mixed_total,
+                2,
+            ),
+            "missing_items": (
+                branch_mixed_missing_items
+            ),
+            "complete": (
+                len(
+                    branch_mixed_missing_items
+                )
+                == 0
+            ),
+            "used_stores": (
+                branch_mixed_used_stores
+            ),
+            "used_markets": (
+                branch_mixed_used_markets
+            ),
+            "stop_count": len(
+                branch_mixed_used_stores
+            ),
+            "market_count": len(
+                branch_mixed_used_markets
+            ),
+            "branch_verified": True,
+        }
+
+        print(
+            "\n📍 BRANCH-SAFE KARMA SEPET AKTİF"
+        )
+
+        print(
+            "💰 Toplam:",
+            mixed_market_option.get(
+                "total"
+            ),
+            "TL",
+        )
+
+        print(
+            "🏪 Gerçek durak sayısı:",
+            mixed_market_option.get(
+                "stop_count"
+            ),
+        )
+
+        print(
+            "📍 Kullanılan şubeler:",
+            [
+                (
+                    store.get("market"),
+                    store.get("depot_name"),
+                    store.get("depot_id"),
+                )
+                for store
+                in mixed_market_option.get(
+                    "used_stores",
+                    [],
+                )
+            ],
+        )
+
+    # ========================================================
     # EN FAZLA 2 MARKET OPTİMİZASYONU
     # ========================================================
     from itertools import combinations
 
+    # ========================================================
+    # BRANCH-SAFE 2 MARKET — SHADOW V1
+    #
+    # Konum aktifken:
+    # - yalnızca Market Fiyatı gerçek depot seçenekleri
+    # - en fazla 2 gerçek fiziksel şube
+    # - aynı market zincirinden iki farklı şube bir çift
+    #   olarak kullanılmaz
+    #
+    # Henüz mevcut two_market_options / recommendation
+    # değiştirilmez.
+    # ========================================================
+
+    branch_safe_two_market_options: List[Dict] = []
+    best_branch_safe_two_market_option = None
+
+    if location_filter_active:
+
+        # ----------------------------------------------------
+        # Her gerçek şube için:
+        # requested_item -> strict MF options
+        # ----------------------------------------------------
+        branch_option_index: Dict[
+            tuple,
+            Dict[str, List[Dict]],
+        ] = {}
+
+        branch_metadata: Dict[
+            tuple,
+            Dict[str, Any],
+        ] = {}
+
+        for branch_market_name in all_market_names:
+
+            for original_item in items:
+
+                item_data = market_data.get(
+                    branch_market_name,
+                    {},
+                ).get(
+                    original_item,
+                    {},
+                )
+
+                strict_options = item_data.get(
+                    "options",
+                    [],
+                )
+
+                for option in strict_options:
+
+                    if (
+                        str(
+                            option.get(
+                                "source",
+                                "",
+                            )
+                        ).lower()
+                        != "marketfiyati"
+                    ):
+                        continue
+
+                    depot_id = option.get(
+                        "depot_id"
+                    )
+
+                    if not depot_id:
+                        continue
+
+                    store_key = (
+                        branch_market_name,
+                        str(depot_id),
+                    )
+
+                    branch_option_index.setdefault(
+                        store_key,
+                        {},
+                    ).setdefault(
+                        original_item,
+                        [],
+                    ).append(option)
+
+                    if store_key not in branch_metadata:
+                        branch_metadata[store_key] = {
+                            "market": branch_market_name,
+                            "depot_id": depot_id,
+                            "depot_name": option.get(
+                                "depot_name"
+                            ),
+                            "latitude": option.get(
+                                "latitude"
+                            ),
+                            "longitude": option.get(
+                                "longitude"
+                            ),
+                        }
+
+        verified_store_keys = list(
+            branch_option_index.keys()
+        )
+
+        # ----------------------------------------------------
+        # İki GERÇEK şube kombinasyonu
+        # ----------------------------------------------------
+        for (
+            first_store_key,
+            second_store_key,
+        ) in combinations(
+            verified_store_keys,
+            2,
+        ):
+
+            first_market = first_store_key[0]
+            second_market = second_store_key[0]
+
+            # Aynı zincirin iki farklı şubesini
+            # "2 market" olarak göstermiyoruz.
+            if first_market == second_market:
+                continue
+
+            allowed_store_keys = {
+                first_store_key,
+                second_store_key,
+            }
+
+            pair_items: List[Dict] = []
+            pair_missing_items: List[str] = []
+            pair_total = 0.0
+
+            for original_item in items:
+
+                pair_strict_options: List[
+                    Dict
+                ] = []
+
+                for store_key in allowed_store_keys:
+                    pair_strict_options.extend(
+                        branch_option_index.get(
+                            store_key,
+                            {},
+                        ).get(
+                            original_item,
+                            [],
+                        )
+                    )
+
+                cheapest = get_cheapest_option(
+                    pair_strict_options
+                )
+
+                if cheapest is None:
+                    pair_missing_items.append(
+                        original_item
+                    )
+                    continue
+
+                selected = dict(cheapest)
+
+                selected["item"] = original_item
+                selected["item_name"] = original_item
+                selected[
+                    "original_item"
+                ] = original_item
+                selected[
+                    "requested_item"
+                ] = original_item
+
+                pair_items.append(selected)
+
+                pair_total += float(
+                    selected["price"]
+                )
+
+            # ------------------------------------------------
+            # Gerçekte hangi fiziksel şubeler kullanıldı?
+            # ------------------------------------------------
+            used_store_map: Dict[
+                tuple,
+                Dict[str, Any],
+            ] = {}
+
+            for product in pair_items:
+
+                product_market = product.get(
+                    "market"
+                )
+
+                product_depot_id = product.get(
+                    "depot_id"
+                )
+
+                if (
+                    not product_market
+                    or not product_depot_id
+                ):
+                    continue
+
+                used_key = (
+                    str(product_market),
+                    str(product_depot_id),
+                )
+
+                used_store_map[used_key] = {
+                    "market": product_market,
+                    "depot_id": product_depot_id,
+                    "depot_name": product.get(
+                        "depot_name"
+                    ),
+                    "latitude": product.get(
+                        "latitude"
+                    ),
+                    "longitude": product.get(
+                        "longitude"
+                    ),
+                }
+
+            used_stores = list(
+                used_store_map.values()
+            )
+
+            used_markets = sorted({
+                str(store.get("market"))
+                for store in used_stores
+                if store.get("market")
+            })
+
+            allowed_stores = [
+                branch_metadata[
+                    first_store_key
+                ],
+                branch_metadata[
+                    second_store_key
+                ],
+            ]
+
+            branch_safe_two_market_options.append(
+                {
+                    "allowed_stores": allowed_stores,
+                    "allowed_markets": sorted(
+                        {
+                            first_market,
+                            second_market,
+                        }
+                    ),
+                    "used_stores": used_stores,
+                    "used_markets": used_markets,
+                    "market_count": len(
+                        used_markets
+                    ),
+                    "stop_count": len(
+                        used_stores
+                    ),
+                    "items": pair_items,
+                    "cheapest_items": pair_items,
+                    "total": round(
+                        pair_total,
+                        2,
+                    ),
+                    "missing_items": (
+                        pair_missing_items
+                    ),
+                    "complete": (
+                        len(
+                            pair_missing_items
+                        )
+                        == 0
+                    ),
+                    "branch_verified": True,
+                }
+            )
+
+        complete_branch_safe_two = [
+            option
+            for option
+            in branch_safe_two_market_options
+            if option.get("complete")
+        ]
+
+        if complete_branch_safe_two:
+            best_branch_safe_two_market_option = min(
+                complete_branch_safe_two,
+                key=lambda option: (
+                    option["total"],
+                    option.get(
+                        "stop_count",
+                        999,
+                    ),
+                ),
+            )
+
+        # Debug için okunabilir sırala.
+        branch_safe_two_market_options.sort(
+            key=lambda option: (
+                not option.get(
+                    "complete",
+                    False,
+                ),
+                len(
+                    option.get(
+                        "missing_items",
+                        [],
+                    )
+                ),
+                option.get(
+                    "total",
+                    0.0,
+                ),
+            )
+        )
+
+        print(
+            "\n📍 BRANCH-SAFE 2 MARKET SHADOW"
+        )
+
+        if best_branch_safe_two_market_option:
+
+            print(
+                "✅ Toplam:",
+                best_branch_safe_two_market_option[
+                    "total"
+                ],
+                "TL",
+            )
+
+            print(
+                "🏪 Kullanılan gerçek şubeler:",
+                [
+                    (
+                        store.get("market"),
+                        store.get("depot_name"),
+                        store.get("depot_id"),
+                    )
+                    for store
+                    in best_branch_safe_two_market_option.get(
+                        "used_stores",
+                        [],
+                    )
+                ],
+            )
+
+        else:
+            print(
+                "❌ Sepeti tamamlayan "
+                "2 gerçek şube kombinasyonu yok."
+            )
+
     two_market_options: List[Dict] = []
 
-    market_names = list(MARKETS.keys())
+    # Market Fiyatı dahil bütün aktif marketler
+    # 2-market optimizasyonuna katılmalı.
+    market_names = list(all_market_names)
 
     for market_pair in combinations(market_names, 2):
         pair_items: List[Dict] = []
@@ -1612,6 +4679,171 @@ def optimize_basket(request: BasketRequest):
         if complete_two_market_options
         else None
     )
+
+    # ========================================================
+    # BRANCH-SAFE 2 MARKET — PRODUCTION V1
+    #
+    # "En fazla 2 market" = 1 veya 2 gerçek fiziksel durak.
+    #
+    # Konum aktifken legacy zincir bazlı sonuç production
+    # sonucunda kullanılmaz.
+    # ========================================================
+
+    if location_filter_active:
+
+        branch_safe_two_candidates: List[Dict] = []
+
+        # ----------------------------------------------------
+        # 1 gerçek şubeli adaylar
+        # ----------------------------------------------------
+        for (
+            branch_market_name,
+            branch_basket,
+        ) in single_market_options.items():
+
+            if not branch_basket.get("complete"):
+                continue
+
+            depot_id = branch_basket.get(
+                "depot_id"
+            )
+
+            if not depot_id:
+                continue
+
+            used_store = {
+                "market": branch_market_name,
+                "depot_id": depot_id,
+                "depot_name": branch_basket.get(
+                    "depot_name"
+                ),
+                "latitude": branch_basket.get(
+                    "latitude"
+                ),
+                "longitude": branch_basket.get(
+                    "longitude"
+                ),
+            }
+
+            one_store_candidate = {
+                "allowed_stores": [
+                    used_store
+                ],
+                "allowed_markets": [
+                    branch_market_name
+                ],
+                "used_stores": [
+                    used_store
+                ],
+                "used_markets": [
+                    branch_market_name
+                ],
+                "market_count": 1,
+                "stop_count": 1,
+                "items": branch_basket.get(
+                    "cheapest_items",
+                    [],
+                ),
+                "cheapest_items": (
+                    branch_basket.get(
+                        "cheapest_items",
+                        [],
+                    )
+                ),
+                "total": round(
+                    float(
+                        branch_basket.get(
+                            "total",
+                            0.0,
+                        )
+                    ),
+                    2,
+                ),
+                "missing_items": [],
+                "complete": True,
+                "branch_verified": True,
+            }
+
+            branch_safe_two_candidates.append(
+                one_store_candidate
+            )
+
+        # ----------------------------------------------------
+        # 2 gerçek şubeli adaylar
+        # ----------------------------------------------------
+        branch_safe_two_candidates.extend(
+            [
+                option
+                for option
+                in branch_safe_two_market_options
+                if option.get("complete")
+            ]
+        )
+
+        # Production listesi artık gerçek fiziksel
+        # 1 veya 2 durak adaylarıdır.
+        two_market_options = (
+            branch_safe_two_candidates
+        )
+
+        best_two_market_option = (
+            min(
+                branch_safe_two_candidates,
+                key=lambda option: (
+                    float(
+                        option.get(
+                            "total",
+                            float("inf"),
+                        )
+                    ),
+                    int(
+                        option.get(
+                            "stop_count",
+                            999,
+                        )
+                    ),
+                ),
+            )
+            if branch_safe_two_candidates
+            else None
+        )
+
+        print(
+            "\n📍 BRANCH-SAFE EN FAZLA "
+            "2 MARKET PRODUCTION AKTİF"
+        )
+
+        if best_two_market_option:
+            print(
+                "🏪 Gerçek durak:",
+                best_two_market_option.get(
+                    "stop_count"
+                ),
+            )
+
+            print(
+                "💰 Gerçek toplam:",
+                best_two_market_option.get(
+                    "total"
+                ),
+                "TL",
+            )
+
+            print(
+                "📍 Şubeler:",
+                [
+                    (
+                        store.get("market"),
+                        store.get("depot_name"),
+                        store.get("depot_id"),
+                    )
+                    for store
+                    in best_two_market_option.get(
+                        "used_stores",
+                        [],
+                    )
+                ],
+            )
 
     print("\n🎯 EN FAZLA 2 MARKET OPTİMİZASYONU")
 
@@ -1831,59 +5063,140 @@ def optimize_basket(request: BasketRequest):
             f"bu yüzden tek marketi öneriyoruz."
         )
 
-    # Tam karma sepet 3+ market kullanıyorsa,
-    # fazladan markete gitmeye gerçekten değiyor mu?
+    # ========================================================
+    # 3+ DURAK / KARMA SEPET KARARI — BRANCH-SAFE FINAL
+    #
+    # 3. ve sonraki fiziksel durağın ek faydası,
+    # tek-market planına göre değil EN FAZLA 2 DURAK
+    # planına göre ölçülür.
+    # ========================================================
+
+    mixed_comparison_count = (
+        int(
+            mixed_market_option.get(
+                "stop_count",
+                mixed_market_count,
+            )
+            or mixed_market_count
+        )
+        if location_filter_active
+        else mixed_market_count
+    )
+
     if (
         mixed_total_value is not None
-        and mixed_market_count > 2
+        and mixed_comparison_count > 2
         and recommended_total is not None
-        and mixed_total_value < recommended_total
     ):
-        extra_saving = round(
-            recommended_total - mixed_total_value,
-            2,
+
+        # 3.+ durağın gerçek ek faydası için baz:
+        # mümkünse en iyi 2-durak planı.
+        extra_market_baseline_total = (
+            two_total
+            if two_total is not None
+            else recommended_total
+        )
+
+        extra_saving = max(
+            0.0,
+            round(
+                extra_market_baseline_total
+                - mixed_total_value,
+                2,
+            ),
         )
 
         extra_saving_percent = (
             round(
                 (
                     extra_saving
-                    / recommended_total
+                    / extra_market_baseline_total
                 ) * 100,
                 2,
             )
-            if recommended_total > 0
+            if extra_market_baseline_total > 0
             else 0.0
         )
 
         worth_extra_market = (
             extra_saving
-            >= EXTRA_MARKET_MIN_SAVINGS_TL
+                >= EXTRA_MARKET_MIN_SAVINGS_TL
             and extra_saving_percent
-            >= EXTRA_MARKET_MIN_SAVINGS_PERCENT
+                >= EXTRA_MARKET_MIN_SAVINGS_PERCENT
         )
 
         if worth_extra_market:
             recommendation_type = "mixed"
-            recommendation_title = "En ucuz karma sepet"
+            recommendation_title = (
+                "Karma sepet daha avantajlı"
+            )
             recommended_total = mixed_total_value
-            recommended_markets = mixed_used_markets
-            recommended_market_count = mixed_market_count
+
+            recommended_markets = (
+                mixed_market_option.get(
+                    "used_markets"
+                )
+                or mixed_used_markets
+            )
+
+            recommended_market_count = (
+                mixed_comparison_count
+            )
+
+            if location_filter_active:
+                recommendation_message = (
+                    f"{mixed_comparison_count} gerçek şube "
+                    f"kullanarak en fazla 2 şubeli "
+                    f"seçeneğe göre "
+                    f"{extra_saving:.2f} TL daha "
+                    f"tasarruf edebilirsin."
+                )
+            else:
+                recommendation_message = (
+                    f"{mixed_comparison_count} market "
+                    f"kullanarak 2 market seçeneğine göre "
+                    f"{extra_saving:.2f} TL daha "
+                    f"tasarruf edebilirsin."
+                )
+
+        else:
+            if location_filter_active:
+                if extra_saving <= 0.01:
+                    extra_message = (
+                        f"{mixed_comparison_count}. şubeye "
+                        f"gitmek ek tasarruf sağlamıyor; "
+                        f"bu yüzden fazladan şubeye "
+                        f"gitmeni önermiyoruz."
+                    )
+                else:
+                    extra_message = (
+                        f"{mixed_comparison_count}. şube "
+                        f"yalnızca {extra_saving:.2f} TL "
+                        f"ek tasarruf sağlıyor; "
+                        f"bu yüzden fazladan şubeye "
+                        f"gitmeni önermiyoruz."
+                    )
+            else:
+                if extra_saving <= 0.01:
+                    extra_message = (
+                        f"{mixed_comparison_count}. markete "
+                        f"gitmek ek tasarruf sağlamıyor; "
+                        f"bu yüzden fazladan markete "
+                        f"gitmeni önermiyoruz."
+                    )
+                else:
+                    extra_message = (
+                        f"{mixed_comparison_count}. market "
+                        f"seçeneği yalnızca "
+                        f"{extra_saving:.2f} TL "
+                        f"ek tasarruf sağlıyor; "
+                        f"bu yüzden fazladan markete "
+                        f"gitmeni önermiyoruz."
+                    )
 
             recommendation_message = (
-                f"{mixed_market_count} market kullanarak "
-                f"2 market seçeneğine göre "
-                f"{extra_saving:.2f} TL daha "
-                f"tasarruf edebilirsin."
-            )
-        else:
-            recommendation_message = (
                 f"{recommendation_message} "
-                f"{mixed_market_count}. market seçeneği "
-                f"yalnızca {extra_saving:.2f} TL "
-                f"ek tasarruf sağlıyor; "
-                f"bu yüzden fazladan markete "
-                f"gitmeni önermiyoruz."
+                f"{extra_message}"
             )
 
     # Eğer karma sepet ile 2 market aynı fiyatsa
@@ -1916,6 +5229,174 @@ def optimize_basket(request: BasketRequest):
             f"ek tasarruf sağlamıyor."
         )
 
+    # ========================================================
+    # ÖNERİ FALLBACK — TEK MARKET YOK, GEÇERLİ PLAN VAR
+    #
+    # Eksiksiz tek-market sepeti bulunamadığında fakat gerçek
+    # 1 veya 2 duraklı plan bulunduğunda öneriyi None bırakma.
+    # ========================================================
+    if (
+        recommendation_type is None
+        and isinstance(best_two_market_option, dict)
+        and best_two_market_option.get("complete")
+        and two_total is not None
+    ):
+        recommended_markets = list(
+            best_two_market_option.get("used_markets")
+            or best_two_market_option.get("allowed_markets")
+            or []
+        )
+
+        fallback_stop_count = int(
+            best_two_market_option.get("stop_count")
+            or len(
+                best_two_market_option.get(
+                    "used_stores",
+                    [],
+                )
+            )
+            or len(recommended_markets)
+            or 1
+        )
+
+        recommended_total = two_total
+        recommended_market_count = fallback_stop_count
+
+        market_text = " + ".join(recommended_markets)
+
+        if fallback_stop_count <= 1:
+            recommendation_type = "single_market"
+            recommendation_title = "Tek market yeterli"
+
+            recommendation_message = (
+                f"{market_text} ile sepetinin tamamını "
+                f"{two_total:.2f} TL'ye alabilirsin."
+            )
+        else:
+            recommendation_type = "two_markets"
+            recommendation_title = "2 market gerekli"
+
+            if location_filter_active:
+                recommendation_message = (
+                    f"Sepetin tek bir gerçek şubede tamamlanamıyor. "
+                    f"{market_text} şubelerini kullanarak "
+                    f"{two_total:.2f} TL'ye tamamlayabilirsin."
+                )
+            else:
+                recommendation_message = (
+                    f"Sepetin tek markette tamamlanamıyor. "
+                    f"{market_text} ile "
+                    f"{two_total:.2f} TL'ye tamamlayabilirsin."
+                )
+
+    # ========================================================
+    # ÖNERİ FALLBACK — TEK MARKET YOK, GEÇERLİ PLAN VAR
+    #
+    # Eksiksiz tek-market sepeti bulunamadığında fakat gerçek
+    # 1 veya 2 duraklı plan bulunduğunda öneriyi None bırakma.
+    # ========================================================
+    if (
+        recommendation_type is None
+        and isinstance(best_two_market_option, dict)
+        and best_two_market_option.get("complete")
+        and two_total is not None
+    ):
+        recommended_markets = list(
+            best_two_market_option.get("used_markets")
+            or best_two_market_option.get("allowed_markets")
+            or []
+        )
+
+        fallback_stop_count = int(
+            best_two_market_option.get("stop_count")
+            or len(
+                best_two_market_option.get(
+                    "used_stores",
+                    [],
+                )
+            )
+            or len(recommended_markets)
+            or 1
+        )
+
+        recommended_total = two_total
+        recommended_market_count = fallback_stop_count
+
+        market_text = " + ".join(recommended_markets)
+
+        if fallback_stop_count <= 1:
+            recommendation_type = "single_market"
+            recommendation_title = "Tek market yeterli"
+
+            recommendation_message = (
+                f"{market_text} ile sepetinin tamamını "
+                f"{two_total:.2f} TL'ye alabilirsin."
+            )
+        else:
+            recommendation_type = "two_markets"
+            recommendation_title = "2 market gerekli"
+
+            if location_filter_active:
+                recommendation_message = (
+                    f"Sepetin tek bir gerçek şubede tamamlanamıyor. "
+                    f"{market_text} şubelerini kullanarak "
+                    f"{two_total:.2f} TL'ye tamamlayabilirsin."
+                )
+            else:
+                recommendation_message = (
+                    f"Sepetin tek markette tamamlanamıyor. "
+                    f"{market_text} ile "
+                    f"{two_total:.2f} TL'ye tamamlayabilirsin."
+                )
+
+    # ========================================================
+    # ÖNERİ FALLBACK — 1/2 DURAKTA TAMAMLANMIYOR, KARMA TAMAM
+    # ========================================================
+    if (
+        recommendation_type is None
+        and isinstance(mixed_market_option, dict)
+        and mixed_market_option.get("complete")
+        and mixed_total_value is not None
+    ):
+        recommended_markets = list(
+            mixed_market_option.get("used_markets")
+            or mixed_used_markets
+            or []
+        )
+
+        mixed_fallback_stop_count = int(
+            mixed_market_option.get("stop_count")
+            or len(
+                mixed_market_option.get(
+                    "used_stores",
+                    [],
+                )
+            )
+            or len(recommended_markets)
+            or 1
+        )
+
+        recommendation_type = "mixed"
+        recommendation_title = "Karma sepet gerekli"
+        recommended_total = mixed_total_value
+        recommended_market_count = mixed_fallback_stop_count
+
+        market_text = " + ".join(recommended_markets)
+
+        if location_filter_active:
+            recommendation_message = (
+                f"Sepetin 1 veya 2 gerçek şubede tamamlanamıyor. "
+                f"{mixed_fallback_stop_count} gerçek şubeli "
+                f"{market_text} planıyla "
+                f"{mixed_total_value:.2f} TL'ye tamamlayabilirsin."
+            )
+        else:
+            recommendation_message = (
+                f"Sepetin 1 veya 2 markette tamamlanamıyor. "
+                f"{mixed_fallback_stop_count} market kullanarak "
+                f"{mixed_total_value:.2f} TL'ye tamamlayabilirsin."
+            )
+
     shopping_recommendation = {
         "recommended_type": recommendation_type,
         "title": recommendation_title,
@@ -1935,6 +5416,30 @@ def optimize_basket(request: BasketRequest):
                         best_single_market_option["market"],
                     "total":
                         round(single_total, 2),
+
+                    # FRONTEND BRANCH METADATA V1
+                    "depot_id":
+                        best_single_market_option.get(
+                            "depot_id"
+                        ),
+                    "depot_name":
+                        best_single_market_option.get(
+                            "depot_name"
+                        ),
+                    "latitude":
+                        best_single_market_option.get(
+                            "latitude"
+                        ),
+                    "longitude":
+                        best_single_market_option.get(
+                            "longitude"
+                        ),
+                    "branch_verified":
+                        bool(
+                            best_single_market_option.get(
+                                "branch_verified"
+                            )
+                        ),
                 }
                 if best_single_market_option
                 else None
@@ -1951,6 +5456,23 @@ def optimize_basket(request: BasketRequest):
                         ),
                     "total":
                         round(two_total, 2),
+
+                    # FRONTEND BRANCH METADATA V1
+                    "used_stores":
+                        best_two_market_option.get(
+                            "used_stores"
+                        )
+                        or [],
+                    "stop_count":
+                        best_two_market_option.get(
+                            "stop_count"
+                        ),
+                    "branch_verified":
+                        bool(
+                            best_two_market_option.get(
+                                "branch_verified"
+                            )
+                        ),
                 }
                 if best_two_market_option
                 else None
@@ -1962,6 +5484,32 @@ def optimize_basket(request: BasketRequest):
                     "market_count": mixed_market_count,
                     "total":
                         round(mixed_total_value, 2),
+
+                    # FRONTEND BRANCH METADATA V1
+                    "used_stores":
+                        (
+                            mixed_market_option.get(
+                                "used_stores"
+                            )
+                            if mixed_market_option
+                            else []
+                        )
+                        or [],
+                    "stop_count":
+                        (
+                            mixed_market_option.get(
+                                "stop_count"
+                            )
+                            if mixed_market_option
+                            else None
+                        ),
+                    "branch_verified":
+                        bool(
+                            mixed_market_option
+                            and mixed_market_option.get(
+                                "branch_verified"
+                            )
+                        ),
                 }
                 if mixed_total_value is not None
                 else None
@@ -1998,14 +5546,825 @@ def optimize_basket(request: BasketRequest):
         "TL",
     )
 
+    # ========================================================
+    # KULLANICI MARKET SAYISI FİLTRESİ
+    # ========================================================
+    # Bu kısıt yalnızca fiziksel "Mağazadan" modunda aktiftir.
+    #
+    # 1 -> 2 market ve karma planları gösterme
+    # 2 -> 3+ karma planı gösterme
+    # None -> bütün planları koru
+    # ========================================================
+
+    active_max_markets = (
+        request.max_markets
+        if request.shopping_mode == "store"
+        else (
+            request.max_online_orders
+            if request.shopping_mode == "online"
+            else None
+        )
+    )
+
+    if active_max_markets == 1:
+        best_two_market_option = None
+        best_branch_safe_two_market_option = None
+        two_market_options = []
+        branch_safe_two_market_options = []
+        mixed_market_option = None
+
+        if isinstance(
+            shopping_recommendation,
+            dict,
+        ):
+            comparison = (
+                shopping_recommendation
+                .get("comparison")
+            )
+
+            if isinstance(comparison, dict):
+                comparison["best_two_markets"] = None
+                comparison["mixed"] = None
+
+    elif active_max_markets == 2:
+        mixed_market_option = None
+
+        if isinstance(
+            shopping_recommendation,
+            dict,
+        ):
+            comparison = (
+                shopping_recommendation
+                .get("comparison")
+            )
+
+            if isinstance(comparison, dict):
+                comparison["mixed"] = None
+
+    # ========================================================
+    # ONLINE GERÇEK MALİYET V1
+    # ========================================================
+
+    delivery_fee_map = (
+        request.delivery_fees
+        if isinstance(request.delivery_fees, dict)
+        else {}
+    )
+
+    def attach_online_cost(plan):
+        if not isinstance(plan, dict):
+            return plan
+
+        product_total = float(
+            plan.get("total") or 0
+        )
+
+        used_markets = (
+            plan.get("used_markets")
+            or plan.get("allowed_markets")
+            or []
+        )
+
+        if not used_markets:
+            market = plan.get("market")
+            if market:
+                used_markets = [market]
+
+        if not used_markets:
+            items_for_markets = (
+                plan.get("items")
+                or plan.get("cheapest_items")
+                or []
+            )
+
+            used_markets = sorted({
+                str(item.get("market"))
+                for item in items_for_markets
+                if isinstance(item, dict)
+                and item.get("market")
+            })
+
+        known_delivery_total = 0.0
+        unknown_delivery_markets = []
+        minimum_cart_failures = []
+
+        for market_name in used_markets:
+            market_product_total = 0.0
+
+            items_for_market_total = (
+                plan.get("items")
+                or plan.get("cheapest_items")
+                or []
+            )
+
+            for item in items_for_market_total:
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("market")) == str(market_name)
+                ):
+                    try:
+                        market_product_total += float(
+                            item.get("price") or 0
+                        )
+                    except (TypeError, ValueError):
+                        pass
+
+            if (
+                len(used_markets) == 1
+                and market_product_total <= 0
+            ):
+                market_product_total = product_total
+
+            # =================================================
+            # ONLINE TESLİMAT KURALLARI V1
+            # =================================================
+
+            if market_name == "ŞOK":
+                if market_product_total < 375:
+                    minimum_cart_failures.append(
+                        {
+                            "market": "ŞOK",
+                            "minimum": 375.0,
+                            "current": round(
+                                market_product_total,
+                                2,
+                            ),
+                        }
+                    )
+                    continue
+
+                if market_product_total < 750:
+                    known_delivery_total += 79.0
+                elif market_product_total < 1500:
+                    known_delivery_total += 49.0
+                else:
+                    known_delivery_total += 0.0
+
+                continue
+
+            if market_name == "A101":
+                if market_product_total < 1250:
+                    known_delivery_total += 49.0
+                else:
+                    known_delivery_total += 0.0
+
+                continue
+
+            if market_name == "CarrefourSA":
+                if market_product_total < 500:
+                    minimum_cart_failures.append(
+                        {
+                            "market": "CarrefourSA",
+                            "minimum": 500.0,
+                            "current": round(
+                                market_product_total,
+                                2,
+                            ),
+                        }
+                    )
+                    continue
+
+                known_delivery_total += 0.0
+                continue
+
+            # Migros ve diğer değişken ücretli marketlerde
+            # mevcut manuel/bilinmeyen ücret davranışını koru.
+            if market_name in delivery_fee_map:
+                known_delivery_total += float(
+                    delivery_fee_map[market_name]
+                )
+            else:
+                unknown_delivery_markets.append(
+                    market_name
+                )
+
+        delivery_complete = (
+            len(unknown_delivery_markets) == 0
+            and len(minimum_cart_failures) == 0
+        )
+
+        plan["product_total"] = round(
+            product_total,
+            2,
+        )
+
+        plan["delivery_total"] = round(
+            known_delivery_total,
+            2,
+        )
+
+        plan["unknown_delivery_markets"] = (
+            unknown_delivery_markets
+        )
+
+        plan["minimum_cart_failures"] = (
+            minimum_cart_failures
+        )
+
+        plan["delivery_complete"] = (
+            delivery_complete
+        )
+
+        plan["online_total"] = (
+            round(
+                product_total
+                + known_delivery_total,
+                2,
+            )
+            if delivery_complete
+            else None
+        )
+
+        return plan
+
+    if request.shopping_mode == "online":
+
+        for market_name, plan in (
+            single_market_options.items()
+        ):
+            if isinstance(plan, dict):
+                plan.setdefault(
+                    "market",
+                    market_name,
+                )
+                attach_online_cost(plan)
+
+        for plan in two_market_options:
+            attach_online_cost(plan)
+
+        attach_online_cost(
+            best_two_market_option
+        )
+
+        attach_online_cost(
+            mixed_market_option
+        )
+
+        # -----------------------------------------------
+        # ONLINE SINGLE:
+        # yalnızca teslimatı bilinen planlar arasında
+        # gerçek toplamı karşılaştır.
+        # -----------------------------------------------
+
+        online_single_candidates = []
+
+        for market_name, plan in (
+            single_market_options.items()
+        ):
+            if (
+                isinstance(plan, dict)
+                and plan.get("complete")
+                and plan.get("online_total")
+                is not None
+            ):
+                online_single_candidates.append(
+                    {
+                        "market": market_name,
+                        **plan,
+                    }
+                )
+
+        if online_single_candidates:
+            best_single_market_option = min(
+                online_single_candidates,
+                key=lambda option: (
+                    float(
+                        option["online_total"]
+                    ),
+                    1,
+                ),
+            )
+
+            single_total = float(
+                best_single_market_option[
+                    "online_total"
+                ]
+            )
+
+        # -----------------------------------------------
+        # ONLINE GERÇEK 2 SİPARİŞ V2
+        #
+        # 1 Sipariş zaten ayrı planda gösteriliyor.
+        # Bu yarışa yalnızca gerçekten 2 farklı market
+        # kullanan planlar girer.
+        # -----------------------------------------------
+
+        online_two_candidates = []
+
+        for plan in two_market_options:
+
+            if (
+                not isinstance(plan, dict)
+                or not plan.get("complete")
+                or plan.get("online_total")
+                is None
+            ):
+                continue
+
+            used_markets = (
+                plan.get("used_markets")
+                or []
+            )
+
+            # Metadata yoksa gerçekten kullanılan marketleri
+            # ürünlerden çıkar.
+            if not used_markets:
+                plan_items = (
+                    plan.get("items")
+                    or plan.get(
+                        "cheapest_items"
+                    )
+                    or []
+                )
+
+                used_markets = sorted({
+                    str(
+                        item.get("market")
+                    )
+                    for item in plan_items
+                    if isinstance(item, dict)
+                    and item.get("market")
+                })
+
+            distinct_markets = {
+                str(market_name)
+                for market_name in used_markets
+                if market_name
+            }
+
+            # 2 Sipariş kartında yalnızca gerçekten
+            # iki farklı market kullanan planlar olsun.
+            if len(distinct_markets) != 2:
+                continue
+
+            online_two_candidates.append(
+                plan
+            )
+
+        if online_two_candidates:
+            best_two_market_option = min(
+                online_two_candidates,
+                key=lambda option: (
+                    float(
+                        option["online_total"]
+                    ),
+                    int(
+                        option.get(
+                            "stop_count",
+                            2,
+                        )
+                    ),
+                ),
+            )
+
+            two_total = float(
+                best_two_market_option[
+                    "online_total"
+                ]
+            )
+
+        else:
+            best_two_market_option = None
+            two_total = None
+
+        # Karma planın ürün + teslimat toplamını
+        # metadata olarak taşı.
+        if (
+            isinstance(
+                mixed_market_option,
+                dict,
+            )
+            and mixed_market_option.get(
+                "online_total"
+            )
+            is not None
+        ):
+            mixed_total_value = float(
+                mixed_market_option[
+                    "online_total"
+                ]
+            )
+
+    # ========================================================
+    # ONLINE RECOMMENDATION SYNC V1
+    #
+    # shopping_recommendation yukarıda ürün fiyatlarına göre
+    # oluşturulduğu için Online modda yeniden seçilen planları
+    # frontend comparison alanına senkronla.
+    # ========================================================
+
+    if (
+        request.shopping_mode == "online"
+        and isinstance(
+            shopping_recommendation,
+            dict,
+        )
+    ):
+        comparison = (
+            shopping_recommendation.get(
+                "comparison"
+            )
+        )
+
+        if isinstance(comparison, dict):
+
+            # -----------------------------------------------
+            # 1 SİPARİŞ
+            # -----------------------------------------------
+
+            if isinstance(
+                best_single_market_option,
+                dict,
+            ):
+                comparison[
+                    "best_single_market"
+                ] = {
+                    "market":
+                        best_single_market_option.get(
+                            "market"
+                        ),
+                    "total":
+                        round(
+                            float(
+                                best_single_market_option.get(
+                                    "online_total"
+                                )
+                                if best_single_market_option.get(
+                                    "online_total"
+                                )
+                                is not None
+                                else best_single_market_option.get(
+                                    "total",
+                                    0,
+                                )
+                            ),
+                            2,
+                        ),
+
+                    "product_total":
+                        best_single_market_option.get(
+                            "product_total"
+                        ),
+
+                    "delivery_total":
+                        best_single_market_option.get(
+                            "delivery_total"
+                        ),
+
+                    "online_total":
+                        best_single_market_option.get(
+                            "online_total"
+                        ),
+
+                    "delivery_complete":
+                        best_single_market_option.get(
+                            "delivery_complete"
+                        ),
+
+                    "unknown_delivery_markets":
+                        best_single_market_option.get(
+                            "unknown_delivery_markets",
+                            [],
+                        ),
+
+                    "depot_id":
+                        best_single_market_option.get(
+                            "depot_id"
+                        ),
+
+                    "depot_name":
+                        best_single_market_option.get(
+                            "depot_name"
+                        ),
+
+                    "latitude":
+                        best_single_market_option.get(
+                            "latitude"
+                        ),
+
+                    "longitude":
+                        best_single_market_option.get(
+                            "longitude"
+                        ),
+
+                    "branch_verified":
+                        bool(
+                            best_single_market_option.get(
+                                "branch_verified"
+                            )
+                        ),
+                }
+
+            # -----------------------------------------------
+            # EN FAZLA 2 SİPARİŞ
+            # -----------------------------------------------
+
+            if isinstance(
+                best_two_market_option,
+                dict,
+            ):
+                comparison[
+                    "best_two_markets"
+                ] = {
+                    "markets":
+                        best_two_market_option.get(
+                            "used_markets"
+                        )
+                        or best_two_market_option.get(
+                            "allowed_markets"
+                        )
+                        or [],
+
+                    "total":
+                        round(
+                            float(
+                                best_two_market_option.get(
+                                    "online_total"
+                                )
+                                if best_two_market_option.get(
+                                    "online_total"
+                                )
+                                is not None
+                                else best_two_market_option.get(
+                                    "total",
+                                    0,
+                                )
+                            ),
+                            2,
+                        ),
+
+                    "product_total":
+                        best_two_market_option.get(
+                            "product_total"
+                        ),
+
+                    "delivery_total":
+                        best_two_market_option.get(
+                            "delivery_total"
+                        ),
+
+                    "online_total":
+                        best_two_market_option.get(
+                            "online_total"
+                        ),
+
+                    "delivery_complete":
+                        best_two_market_option.get(
+                            "delivery_complete"
+                        ),
+
+                    "unknown_delivery_markets":
+                        best_two_market_option.get(
+                            "unknown_delivery_markets",
+                            [],
+                        ),
+
+                    "used_stores":
+                        best_two_market_option.get(
+                            "used_stores",
+                            [],
+                        ),
+
+                    "stop_count":
+                        best_two_market_option.get(
+                            "stop_count"
+                        ),
+
+                    "items":
+                        best_two_market_option.get(
+                            "items"
+                        )
+                        or best_two_market_option.get(
+                            "cheapest_items"
+                        )
+                        or [],
+                }
+
+            # -----------------------------------------------
+            # ONLINE FARK ETMEZ — GERÇEK EN UCUZ V1
+            #
+            # max_online_orders=None olduğunda:
+            # teslimat dahil geçerli 1 sipariş, 2 sipariş
+            # ve karma planları karşılaştır.
+            #
+            # "En Ucuz" kartı gerçekten minimum toplamı
+            # göstermeli.
+            # -----------------------------------------------
+
+            if request.max_online_orders is None:
+
+                online_any_candidates = []
+
+                if (
+                    isinstance(
+                        best_single_market_option,
+                        dict,
+                    )
+                    and best_single_market_option.get(
+                        "online_total"
+                    )
+                    is not None
+                ):
+                    online_any_candidates.append(
+                        best_single_market_option
+                    )
+
+                if (
+                    isinstance(
+                        best_two_market_option,
+                        dict,
+                    )
+                    and best_two_market_option.get(
+                        "online_total"
+                    )
+                    is not None
+                ):
+                    online_any_candidates.append(
+                        best_two_market_option
+                    )
+
+                if (
+                    isinstance(
+                        mixed_market_option,
+                        dict,
+                    )
+                    and mixed_market_option.get(
+                        "online_total"
+                    )
+                    is not None
+                ):
+                    online_any_candidates.append(
+                        mixed_market_option
+                    )
+
+                if online_any_candidates:
+
+                    def _online_plan_market_count(plan):
+                        used_markets = (
+                            plan.get("used_markets")
+                            or []
+                        )
+
+                        if not used_markets:
+                            plan_items = (
+                                plan.get("items")
+                                or plan.get(
+                                    "cheapest_items"
+                                )
+                                or []
+                            )
+
+                            used_markets = [
+                                item.get("market")
+                                for item in plan_items
+                                if isinstance(
+                                    item,
+                                    dict,
+                                )
+                                and item.get(
+                                    "market"
+                                )
+                            ]
+
+                        return len({
+                            str(market_name)
+                            for market_name
+                            in used_markets
+                            if market_name
+                        })
+
+                    online_cheapest_plan = min(
+                        online_any_candidates,
+                        key=lambda plan: (
+                            float(
+                                plan[
+                                    "online_total"
+                                ]
+                            ),
+                            _online_plan_market_count(
+                                plan
+                            ),
+                        ),
+                    )
+
+                    cheapest_items = (
+                        online_cheapest_plan.get(
+                            "items"
+                        )
+                        or online_cheapest_plan.get(
+                            "cheapest_items"
+                        )
+                        or []
+                    )
+
+                    cheapest_markets = sorted({
+                        str(
+                            item.get(
+                                "market"
+                            )
+                        )
+                        for item in cheapest_items
+                        if isinstance(
+                            item,
+                            dict,
+                        )
+                        and item.get(
+                            "market"
+                        )
+                    })
+
+                    if not cheapest_markets:
+                        cheapest_markets = list(
+                            online_cheapest_plan.get(
+                                "used_markets"
+                            )
+                            or []
+                        )
+
+                    # Tek sipariş planlarında market bilgisi
+                    # "market" alanında tutuluyor.
+                    if (
+                        not cheapest_markets
+                        and online_cheapest_plan.get(
+                            "market"
+                        )
+                    ):
+                        cheapest_markets = [
+                            str(
+                                online_cheapest_plan.get(
+                                    "market"
+                                )
+                            )
+                        ]
+
+                    comparison["mixed"] = {
+                        **online_cheapest_plan,
+                        "markets":
+                            cheapest_markets,
+                        "used_markets":
+                            cheapest_markets,
+                        "market_count":
+                            len(
+                                cheapest_markets
+                            ),
+                        "items":
+                            cheapest_items,
+                        "cheapest_items":
+                            cheapest_items,
+                        "total":
+                            round(
+                                float(
+                                    online_cheapest_plan[
+                                        "online_total"
+                                    ]
+                                ),
+                                2,
+                            ),
+                    }
+
+                else:
+                    comparison["mixed"] = None
+
+            # Online'da sipariş sayısı sınırı varsa eski
+            # karma metadata davranışını koru.
+            elif isinstance(
+                mixed_market_option,
+                dict,
+            ):
+                comparison["mixed"] = {
+                    **mixed_market_option,
+                    "total":
+                        round(
+                            float(
+                                mixed_market_option.get(
+                                    "online_total"
+                                )
+                                if mixed_market_option.get(
+                                    "online_total"
+                                )
+                                is not None
+                                else mixed_market_option.get(
+                                    "total",
+                                    0,
+                                )
+                            ),
+                            2,
+                        ),
+                }
+
     response = {
         "status": "success",
         "analysis": {
             "requested_items": items,
-            "markets": list(MARKETS.keys()),
+            "markets": all_market_names,
             "single_market_options": single_market_options,
+            "branch_safe_single_shadow": branch_safe_single_shadow,
+            "branch_safe_single_market_options": branch_safe_single_market_options,
+            "location_filter_active": location_filter_active,
             "two_market_options": two_market_options,
             "best_two_market_option": best_two_market_option,
+            "branch_safe_two_market_options": branch_safe_two_market_options,
+            "best_branch_safe_two_market_option": best_branch_safe_two_market_option,
             "mixed_market_option": mixed_market_option,
             "shopping_recommendation": shopping_recommendation,
         },
@@ -2246,7 +6605,16 @@ def ai_optimize_basket(request: BasketRequest):
 
         result = optimize_basket(
             BasketRequest(
-                user_input=normalized_input
+                user_input=normalized_input,
+                latitude=request.latitude,
+                longitude=request.longitude,
+                distance=request.distance,
+                selected_markets=request.selected_markets,
+                manual_selections=request.manual_selections,
+                shopping_mode=request.shopping_mode,
+                max_markets=request.max_markets,
+                max_online_orders=request.max_online_orders,
+                delivery_fees=request.delivery_fees,
             )
         )
 
@@ -2291,7 +6659,16 @@ def ai_optimize_basket(request: BasketRequest):
 
         result = optimize_basket(
             BasketRequest(
-                user_input=normalized_input
+                user_input=normalized_input,
+                latitude=request.latitude,
+                longitude=request.longitude,
+                distance=request.distance,
+                selected_markets=request.selected_markets,
+                manual_selections=request.manual_selections,
+                shopping_mode=request.shopping_mode,
+                max_markets=request.max_markets,
+                max_online_orders=request.max_online_orders,
+                delivery_fees=request.delivery_fees,
             )
         )
 
@@ -2320,7 +6697,16 @@ def ai_optimize_basket(request: BasketRequest):
 
         result = optimize_basket(
             BasketRequest(
-                user_input=normalized_input
+                user_input=normalized_input,
+                latitude=request.latitude,
+                longitude=request.longitude,
+                distance=request.distance,
+                selected_markets=request.selected_markets,
+                manual_selections=request.manual_selections,
+                shopping_mode=request.shopping_mode,
+                max_markets=request.max_markets,
+                max_online_orders=request.max_online_orders,
+                delivery_fees=request.delivery_fees,
             )
         )
 
